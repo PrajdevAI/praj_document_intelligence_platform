@@ -1,0 +1,268 @@
+"""Bedrock-backed pointer extractor.
+
+Implements the ``Extractor`` Protocol via Amazon Bedrock's ``converse`` API
+with Instructor-style JSON schema output. Per-tenant inference profile
+routing (H3) is applied when the settings' ``tenant_inference_profiles``
+map names the tenant.
+
+Design notes
+============
+- The adapter is intentionally thin: it builds the request, calls
+  ``bedrock-runtime.converse``, parses the JSON, hands the parsed pointers
+  to the existing B3 ``copy_value`` deterministic copier, and surfaces the
+  Pydantic-validation failure path to the recovery ladder.
+- Local tests never touch AWS. They use ``botocore.stub.Stubber`` (or moto
+  where it supports Bedrock) via the injected ``client`` argument.
+- The optional ``PRAJ_BEDROCK_ENDPOINT_URL`` env var lets a developer
+  point this at a localstack / moto bedrock-runtime endpoint without any
+  code change.
+- Retries on schema-validation failure use ``settings.instructor_max_retries``
+  (G1). On the last failure the extractor raises ``ValidationFailed`` and
+  the recovery ladder catches it.
+"""
+from __future__ import annotations
+
+import json
+import logging
+import os
+from dataclasses import dataclass, field
+from typing import Any, Mapping, Sequence
+
+import boto3
+from botocore.config import Config as BotoConfig
+from pydantic import BaseModel, Field, ValidationError, field_validator
+
+from ..config import Settings, get_settings
+from ..errors import ValidationFailed
+from .extraction import JOIN_RULES, ExtractionResult, Pointer, copy_value
+from .parsing import Block
+
+
+_LOG = logging.getLogger(__name__)
+
+
+# ---------- Request-side JSON schema (Instructor-style) -----------------
+
+
+class _PointerJson(BaseModel):
+    """Schema the model must fill. Keeps the surface tiny on purpose."""
+
+    block_ids: list[str] = Field(min_length=1)
+    join: str | None = None
+
+    @field_validator("join")
+    @classmethod
+    def _validate_join(cls, v: str | None) -> str | None:
+        if v is not None and v not in JOIN_RULES:
+            raise ValueError(f"unknown join rule: {v}")
+        return v
+
+
+class _ExtractionJson(BaseModel):
+    """Top-level model: ``{field_name: {block_ids, join}}``."""
+
+    pointers: dict[str, _PointerJson]
+
+    @field_validator("pointers")
+    @classmethod
+    def _validate_pointers(cls, v: dict[str, _PointerJson]) -> dict[str, _PointerJson]:
+        for name, p in v.items():
+            if len(p.block_ids) == 1 and p.join is not None:
+                raise ValueError(f"{name}: single-block pointer must have join=None")
+        return v
+
+
+# ---------- Adapter ------------------------------------------------------
+
+
+def _build_bedrock_client(settings: Settings) -> Any:
+    """Honour ``PRAJ_BEDROCK_ENDPOINT_URL`` so moto/localstack can be targeted."""
+    endpoint = os.environ.get("PRAJ_BEDROCK_ENDPOINT_URL") or None
+    session = boto3.Session(region_name=settings.bedrock_region)
+    return session.client(
+        "bedrock-runtime",
+        endpoint_url=endpoint,
+        config=BotoConfig(
+            retries={"max_attempts": 3, "mode": "standard"},
+            read_timeout=30,
+            connect_timeout=5,
+        ),
+    )
+
+
+def _pointer_prompt(blocks: Sequence[Block], kind: str, field_names: Sequence[str]) -> str:
+    """Compose the user message. Deterministic order: block id, page, text.
+
+    We never send bbox or other layout hints — the adapter's job is pointer
+    extraction, not visual reasoning. Vision_fallback is a separate branch.
+    """
+    body_lines = [f"Document kind: {kind}", "Fields to extract: " + ", ".join(field_names), ""]
+    body_lines.append("Available blocks (id | page | text):")
+    for b in blocks:
+        bid = b.get("id", "")
+        page = b.get("page", 1)
+        text = (b.get("text") or "").replace("\n", " ")
+        body_lines.append(f"  {bid} | p{page} | {text}")
+    body_lines.append("")
+    body_lines.append(
+        'Return JSON matching {"pointers": {"<field_name>": '
+        '{"block_ids": ["<id>", ...], "join": "concat_none" | "concat_whitespace" | '
+        '"sum" | "pick_first" | null}}}. '
+        "Single-block pointers must use join=null. Use only block ids listed above. "
+        "Do not invent values; name the blocks that contain each field."
+    )
+    return "\n".join(body_lines)
+
+
+def _parse_converse_response(resp: Mapping[str, Any]) -> str:
+    """Extract the text block from a Bedrock converse response."""
+    output = resp.get("output") or {}
+    message = output.get("message") or {}
+    content_list = message.get("content") or []
+    for item in content_list:
+        if isinstance(item, dict) and "text" in item:
+            return item["text"]
+    raise ValidationFailed("bedrock converse response had no text content")
+
+
+def _pick_json(text: str) -> dict[str, Any]:
+    """Tolerate the common case where the model wraps JSON in prose / fences."""
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        pass
+    # Strip ```json fences if present.
+    stripped = text.strip()
+    for fence in ("```json", "```JSON", "```"):
+        if stripped.startswith(fence):
+            stripped = stripped[len(fence):].lstrip()
+            break
+    if stripped.endswith("```"):
+        stripped = stripped[:-3].rstrip()
+    try:
+        return json.loads(stripped)
+    except json.JSONDecodeError as exc:
+        raise ValidationFailed(f"bedrock response was not JSON: {exc}") from exc
+
+
+@dataclass
+class BedrockExtractor:
+    """Production extractor. Pass a pre-built ``client`` in tests."""
+
+    client: Any = None  # boto3 bedrock-runtime client; None means build from settings
+    tenant_id: str = ""
+    settings: Settings | None = None
+    # Instrumentation surfaces so CostLedger can attribute tokens.
+    input_tokens: int = 0
+    output_tokens: int = 0
+    cost_cents: int = 0
+    # Fields hint — when empty the adapter falls back to a generic prompt.
+    field_names: tuple[str, ...] = field(default_factory=tuple)
+
+    def __post_init__(self) -> None:
+        self.settings = self.settings or get_settings()
+        if self.client is None:
+            self.client = _build_bedrock_client(self.settings)
+
+    # --- Extractor Protocol --------------------------------------------
+
+    def extract(self, blocks: Sequence[Block], *, kind: str) -> ExtractionResult:
+        settings = self.settings
+        assert settings is not None  # for the type checker
+        model_id = self._resolve_model_id(settings)
+        prompt = _pointer_prompt(blocks, kind, self.field_names or ("ALL",))
+
+        last_error: Exception | None = None
+        parsed: _ExtractionJson | None = None
+        tokens_in = 0
+        tokens_out = 0
+
+        attempts = max(1, int(settings.instructor_max_retries) + 1)
+        for attempt in range(attempts):
+            try:
+                resp = self.client.converse(
+                    modelId=model_id,
+                    messages=[{"role": "user", "content": [{"text": prompt}]}],
+                    inferenceConfig={"temperature": 0.0, "maxTokens": 2048},
+                )
+            except Exception as exc:  # boto3/botocore surface
+                last_error = exc
+                _LOG.warning(
+                    "bedrock converse failed",
+                    extra={
+                        "attempt": attempt + 1,
+                        "error": exc.__class__.__name__,
+                        "error_detail_len": len(str(exc)),
+                    },
+                )
+                continue
+
+            usage = resp.get("usage") or {}
+            tokens_in += int(usage.get("inputTokens", 0) or 0)
+            tokens_out += int(usage.get("outputTokens", 0) or 0)
+
+            try:
+                text = _parse_converse_response(resp)
+                raw = _pick_json(text)
+                parsed = _ExtractionJson.model_validate(raw)
+                break
+            except (ValidationFailed, ValidationError) as exc:
+                last_error = exc
+                _LOG.info(
+                    "bedrock extractor validation retry",
+                    extra={
+                        "attempt": attempt + 1,
+                        "error": exc.__class__.__name__,
+                        "error_detail_len": len(str(exc)),
+                    },
+                )
+                # Next iteration retries. Instructor-equivalent bounded retry.
+                continue
+
+        self.input_tokens = tokens_in
+        self.output_tokens = tokens_out
+
+        if parsed is None:
+            raise ValidationFailed(
+                f"bedrock extractor exhausted {attempts} attempts: {last_error!r}"
+            )
+
+        # Translate to the domain Pointer type and let the copier produce values.
+        pointers: dict[str, Pointer] = {}
+        for fname, pj in parsed.pointers.items():
+            pointers[fname] = Pointer(block_ids=tuple(pj.block_ids), join=pj.join)
+
+        blocks_by_id = {b["id"]: b for b in blocks}
+        values: dict[str, str | float] = {}
+        for fname, ptr in pointers.items():
+            values[fname] = copy_value(ptr, blocks_by_id)
+
+        return ExtractionResult(
+            pointers=pointers,
+            values=values,
+            input_tokens=tokens_in,
+            output_tokens=tokens_out,
+            cost_cents=self.cost_cents,
+        )
+
+    # --- H3: per-tenant Bedrock inference-profile allowlist -------------
+
+    def _resolve_model_id(self, settings: Settings) -> str:
+        """Prefer a tenant-specific inference profile if the allowlist names one.
+
+        ``tenant_inference_profiles`` is a ``{tenant_id: profile_or_model_id}``
+        map. When the entry is a comma-separated list we pick the first; the
+        IAM guard-rail policy (see ``infra/iam/fargate-task.json``) is the
+        hard enforcement — this adapter is the defence-in-depth.
+        """
+        tid = self.tenant_id
+        if not tid:
+            return settings.bedrock_model_id
+        allowed = settings.tenant_inference_profiles.get(tid)
+        if not allowed:
+            return settings.bedrock_model_id
+        # Accept either a string or a comma-separated allowlist.
+        if isinstance(allowed, str):
+            first = allowed.split(",")[0].strip()
+            return first or settings.bedrock_model_id
+        return settings.bedrock_model_id

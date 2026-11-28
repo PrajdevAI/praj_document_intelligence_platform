@@ -1,0 +1,78 @@
+# Local development stack. Loopback-only ports, no external exposure.
+# All AWS surfaces are stubbed through LocalStack so the app can exercise
+# the S3 / SQS / KMS / Bedrock-runtime shapes without a real AWS account.
+
+services:
+  postgres:
+    image: pgvector/pgvector:pg16
+    container_name: praj-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: praj
+      POSTGRES_USER: praj
+      # Dev-only password lives in the env file and is NOT committed.
+      POSTGRES_PASSWORD_FILE: /run/secrets/postgres_password
+    secrets:
+      - postgres_password
+    ports:
+      - "127.0.0.1:5433:5432"
+    volumes:
+      - praj-postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "praj", "-d", "praj"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  localstack:
+    # Pinned image tag — any version bump must be mirrored in CI.
+    image: localstack/localstack:3.8
+    container_name: praj-localstack
+    restart: unless-stopped
+    environment:
+      # Keep the surface small on purpose.
+      SERVICES: "s3,sqs,sns,kms"
+      DEBUG: "0"
+      PERSISTENCE: "0"
+      AWS_DEFAULT_REGION: us-east-1
+    ports:
+      - "127.0.0.1:4566:4566"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:4566/_localstack/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  app:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    container_name: praj-app
+    depends_on:
+      postgres:
+        condition: service_healthy
+      localstack:
+        condition: service_healthy
+    env_file:
+      - ../.env.example
+    environment:
+      PRAJ_ENV: dev
+      # Override db url to point at the compose postgres service.
+      PRAJ_DB_URL: "postgresql+psycopg://praj:$$POSTGRES_PASSWORD@postgres:5432/praj"
+      PRAJ_S3_ENDPOINT_URL: "http://localstack:4566"
+      PRAJ_BEDROCK_ENDPOINT_URL: "http://localstack:4566"
+      AWS_ACCESS_KEY_ID: "test"
+      AWS_SECRET_ACCESS_KEY: "test"
+      AWS_DEFAULT_REGION: "us-east-1"
+    ports:
+      - "127.0.0.1:8080:8080"
+    restart: unless-stopped
+
+secrets:
+  postgres_password:
+    # Create docker/postgres_password.local beside this file (gitignored).
+    file: ./postgres_password.local
+
+volumes:
+  praj-postgres-data:
+    name: praj-postgres-data

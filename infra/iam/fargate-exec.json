@@ -1,0 +1,58 @@
+{
+  "Version": "2012-10-17",
+  "_comment": "Least-privilege Fargate EXECUTION role. The execution role pulls the image, fetches secrets, and writes container logs. It must not grant anything the application itself uses — that is the task role's job.",
+  "Statement": [
+    {
+      "Sid": "EcrGetAuthToken",
+      "Effect": "Allow",
+      "Action": "ecr:GetAuthorizationToken",
+      "Resource": "*"
+    },
+    {
+      "Sid": "EcrPull",
+      "Effect": "Allow",
+      "Action": [
+        "ecr:BatchCheckLayerAvailability",
+        "ecr:GetDownloadUrlForLayer",
+        "ecr:BatchGetImage"
+      ],
+      "Resource": "arn:aws:ecr:{Region}:{AccountId}:repository/praj-api",
+      "Condition": {
+        "StringEquals": {
+          "aws:ResourceAccount": "{AccountId}"
+        }
+      }
+    },
+    {
+      "Sid": "ContainerLogs",
+      "Effect": "Allow",
+      "Action": [
+        "logs:CreateLogStream",
+        "logs:PutLogEvents"
+      ],
+      "Resource": "arn:aws:logs:{Region}:{AccountId}:log-group:/aws/ecs/praj-{Env}:*"
+    },
+    {
+      "Sid": "SecretFetchForContainerEnv",
+      "Effect": "Allow",
+      "Action": [
+        "secretsmanager:GetSecretValue"
+      ],
+      "Resource": "arn:aws:secretsmanager:{Region}:{AccountId}:secret:praj/{Env}/db-*"
+    },
+    {
+      "Sid": "DecryptSecretCmk",
+      "Effect": "Allow",
+      "Action": "kms:Decrypt",
+      "Resource": "arn:aws:kms:{Region}:{AccountId}:key/*",
+      "Condition": {
+        "StringEquals": {
+          "kms:ViaService": [
+            "secretsmanager.{Region}.amazonaws.com",
+            "logs.{Region}.amazonaws.com"
+          ]
+        }
+      }
+    }
+  ]
+}

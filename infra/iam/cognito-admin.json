@@ -1,0 +1,62 @@
+{
+  "Version": "2012-10-17",
+  "_comment": "Permissions granted to the platform-admin role for Cognito user-pool administration. Platform admins manage tenant user pools but cannot read secrets or alter identity-provider federation; those live in a separate break-glass role.",
+  "Statement": [
+    {
+      "Sid": "ReadOnlyPoolInspection",
+      "Effect": "Allow",
+      "Action": [
+        "cognito-idp:DescribeUserPool",
+        "cognito-idp:DescribeUserPoolClient",
+        "cognito-idp:ListUsers",
+        "cognito-idp:ListGroups",
+        "cognito-idp:ListUserPools"
+      ],
+      "Resource": "arn:aws:cognito-idp:{Region}:{AccountId}:userpool/*",
+      "Condition": {
+        "StringEquals": {
+          "aws:ResourceTag/prajai:env": "{Env}"
+        }
+      }
+    },
+    {
+      "Sid": "AdminCreateAndTagTenantUsers",
+      "Effect": "Allow",
+      "Action": [
+        "cognito-idp:AdminCreateUser",
+        "cognito-idp:AdminAddUserToGroup",
+        "cognito-idp:AdminRemoveUserFromGroup",
+        "cognito-idp:AdminUpdateUserAttributes",
+        "cognito-idp:AdminGetUser",
+        "cognito-idp:AdminDisableUser",
+        "cognito-idp:AdminEnableUser",
+        "cognito-idp:AdminResetUserPassword"
+      ],
+      "Resource": "arn:aws:cognito-idp:{Region}:{AccountId}:userpool/*",
+      "Condition": {
+        "StringEquals": {
+          "aws:ResourceTag/prajai:env": "{Env}"
+        }
+      }
+    },
+    {
+      "Sid": "DenyFederationChanges",
+      "Effect": "Deny",
+      "Action": [
+        "cognito-idp:CreateIdentityProvider",
+        "cognito-idp:DeleteIdentityProvider",
+        "cognito-idp:UpdateIdentityProvider"
+      ],
+      "Resource": "*"
+    },
+    {
+      "Sid": "AuditLogRead",
+      "Effect": "Allow",
+      "Action": [
+        "logs:FilterLogEvents",
+        "logs:GetLogEvents"
+      ],
+      "Resource": "arn:aws:logs:{Region}:{AccountId}:log-group:/aws/cognito/*"
+    }
+  ]
+}

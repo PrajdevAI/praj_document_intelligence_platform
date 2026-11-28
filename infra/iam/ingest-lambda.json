@@ -1,0 +1,55 @@
+{
+  "Version": "2012-10-17",
+  "_comment": "Least-privilege policy for the ingest Lambda. Attach to the Lambda execution role. Resource ARNs are template placeholders; the deployment runbook substitutes {Env}, {AccountId}, {Region}, and {StateMachineName} before applying.",
+  "Statement": [
+    {
+      "Sid": "CloudWatchLogs",
+      "Effect": "Allow",
+      "Action": [
+        "logs:CreateLogStream",
+        "logs:PutLogEvents"
+      ],
+      "Resource": "arn:aws:logs:{Region}:{AccountId}:log-group:/aws/lambda/praj-{Env}-ingest:*"
+    },
+    {
+      "Sid": "SqsConsume",
+      "Effect": "Allow",
+      "Action": [
+        "sqs:ReceiveMessage",
+        "sqs:DeleteMessage",
+        "sqs:GetQueueAttributes"
+      ],
+      "Resource": "arn:aws:sqs:{Region}:{AccountId}:praj-{Env}-ingest"
+    },
+    {
+      "Sid": "StartPipeline",
+      "Effect": "Allow",
+      "Action": "states:StartExecution",
+      "Resource": "arn:aws:states:{Region}:{AccountId}:stateMachine:praj-{Env}-document-pipeline"
+    },
+    {
+      "Sid": "DecryptQueueMessages",
+      "Effect": "Allow",
+      "Action": [
+        "kms:Decrypt",
+        "kms:GenerateDataKey"
+      ],
+      "Resource": "arn:aws:kms:{Region}:{AccountId}:key/{TenantKmsKeyId}",
+      "Condition": {
+        "StringEquals": {
+          "aws:ResourceTag/prajai:env": "{Env}"
+        }
+      }
+    },
+    {
+      "Sid": "ReadUploadTenantTagC10",
+      "_comment": "C10 — ingest Lambda resolves tenant_id from the uploaded object's prajai:tenant tag; GetObjectTagging is the per-key read path the StagePayload builder uses before StartExecution.",
+      "Effect": "Allow",
+      "Action": [
+        "s3:GetObjectTagging",
+        "s3:GetObject"
+      ],
+      "Resource": "arn:aws:s3:::praj-{Env}-ingest/*"
+    }
+  ]
+}

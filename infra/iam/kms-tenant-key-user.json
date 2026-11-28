@@ -1,0 +1,128 @@
+{
+  "Version": "2012-10-17",
+  "_comment": "Key policy fragment attached to a per-tenant CMK. The CMK is a symmetric encrypt/decrypt key used for S3 bucket encryption, SQS message encryption, RDS encryption, and CloudWatch log encryption. Access is gated on a principal tag — only IAM principals already tagged with the matching tenant_id may call KMS on this key.",
+  "Statement": [
+    {
+      "Sid": "RootAccountAdmin",
+      "Effect": "Allow",
+      "Principal": {
+        "AWS": "arn:aws:iam::{AccountId}:root"
+      },
+      "Action": "kms:*",
+      "Resource": "*"
+    },
+    {
+      "Sid": "TenantScopedDataPath",
+      "Effect": "Allow",
+      "Principal": {
+        "AWS": "*"
+      },
+      "Action": [
+        "kms:Decrypt",
+        "kms:GenerateDataKey",
+        "kms:GenerateDataKeyWithoutPlaintext",
+        "kms:DescribeKey"
+      ],
+      "Resource": "*",
+      "Condition": {
+        "StringEquals": {
+          "aws:PrincipalTag/tenant_id": "{TenantId}",
+          "aws:PrincipalAccount": "{AccountId}"
+        }
+      }
+    },
+    {
+      "Sid": "AwsServicesViaCondition",
+      "_comment": "H — service-principal branch is scoped by aws:SourceArn so this key can only wrap data keys for THIS tenant's buckets/queues/log groups. aws:SourceAccount is kept as belt-and-suspenders.",
+      "Effect": "Allow",
+      "Principal": {
+        "Service": [
+          "s3.amazonaws.com",
+          "sqs.amazonaws.com",
+          "logs.{Region}.amazonaws.com",
+          "rds.amazonaws.com"
+        ]
+      },
+      "Action": [
+        "kms:Decrypt",
+        "kms:GenerateDataKey*",
+        "kms:DescribeKey"
+      ],
+      "Resource": "*",
+      "Condition": {
+        "StringEquals": {
+          "aws:SourceAccount": "{AccountId}"
+        },
+        "ArnLike": {
+          "aws:SourceArn": [
+            "arn:aws:s3:::praj-{Env}-{AccountId}-ingest",
+            "arn:aws:s3:::praj-{Env}-{AccountId}-ingest/*",
+            "arn:aws:s3:::praj-{Env}-{AccountId}-evidence",
+            "arn:aws:s3:::praj-{Env}-{AccountId}-evidence/*",
+            "arn:aws:sqs:{Region}:{AccountId}:praj-{Env}-*",
+            "arn:aws:logs:{Region}:{AccountId}:log-group:/aws/*/praj-{Env}-*",
+            "arn:aws:rds:{Region}:{AccountId}:cluster:praj-{Env}-*"
+          ]
+        }
+      }
+    },
+    {
+      "Sid": "EvidenceSignOnlyForSigningKey",
+      "Effect": "Allow",
+      "Principal": {
+        "AWS": "arn:aws:iam::{AccountId}:role/praj-{Env}-fargate-task"
+      },
+      "Action": [
+        "kms:Sign",
+        "kms:GetPublicKey"
+      ],
+      "Resource": "*",
+      "Condition": {
+        "StringEquals": {
+          "aws:ResourceTag/prajai:purpose": "evidence-sign",
+          "aws:PrincipalTag/tenant_id": "{TenantId}"
+        }
+      }
+    },
+    {
+      "Sid": "DenyMismatchedTenantPrincipals",
+      "Effect": "Deny",
+      "Principal": {
+        "AWS": "*"
+      },
+      "Action": "kms:*",
+      "Resource": "*",
+      "Condition": {
+        "StringNotEqualsIfExists": {
+          "aws:PrincipalTag/tenant_id": "{TenantId}"
+        },
+        "StringNotLike": {
+          "aws:PrincipalArn": [
+            "arn:aws:iam::{AccountId}:root",
+            "arn:aws:iam::{AccountId}:role/aws-service-role/*"
+          ]
+        }
+      }
+    },
+    {
+      "Sid": "DenyPrincipalsWithoutTenantTag",
+      "Effect": "Deny",
+      "Principal": {
+        "AWS": "*"
+      },
+      "Action": "kms:*",
+      "Resource": "*",
+      "Condition": {
+        "Null": {
+          "aws:PrincipalTag/tenant_id": "true"
+        },
+        "StringNotLike": {
+          "aws:PrincipalArn": [
+            "arn:aws:iam::{AccountId}:root",
+            "arn:aws:iam::{AccountId}:role/aws-service-role/*"
+          ]
+        }
+      }
+    }
+  ]
+}

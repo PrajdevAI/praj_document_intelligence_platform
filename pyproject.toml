@@ -1,0 +1,35 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "praj-document-intelligence"
+version = "0.1.0"
+description = "Praj Document Intelligence Platform — pointer-extraction document pipeline."
+readme = "Praj_Document_Intelligence_Project_Book.md"
+requires-python = ">=3.11"
+authors = [{ name = "Praj Platform" }]
+license = { text = "Proprietary" }
+
+[project.scripts]
+praj-verify = "praj.evidence.verifier_cli:app"
+
+[tool.setuptools.packages.find]
+include = ["praj*"]
+
+[tool.pytest.ini_options]
+minversion = "8.0"
+testpaths = ["tests"]
+addopts = "-ra -q --strict-markers"
+markers = [
+    "integration: integration tests requiring docker-compose",
+    "aws: tests requiring real AWS access (skipped by default)",
+    "e2e: end-to-end pipeline tests (mocked AWS boundary)",
+]
+filterwarnings = [
+    "ignore::DeprecationWarning",
+]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"

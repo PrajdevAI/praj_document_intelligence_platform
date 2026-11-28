@@ -1,0 +1,89 @@
+"""ExportEvidence stage — H1 ownership lands here.
+
+The stage writes a signed evidence bundle checkpoint. Two gates MUST
+both be true:
+
+- ``doc.status == "done"`` (persist stage has flipped it)
+- no pending ReviewTask for this document (ReviewTaskRepo.pending()
+  filtered to the document)
+
+Either gate missing and the stage returns ``needs_human`` without
+exporting — the ASL routes to EnqueueReview.
+
+Also handles H6: when the payload carries a ``callback_token`` (produced
+by the SFN ``$$.Task.Token`` context object), it is used verbatim on the
+ReviewTask row. Absent token → the ReviewTask repo's uuid fallback stays
+in effect; see the EnqueueReview caller in workflow.run_pipeline.
+"""
+from __future__ import annotations
+
+from typing import Any, Mapping
+
+from ...data.repositories import DocumentRepo, ReviewTaskRepo
+from ..stage_dispatcher import register_stage
+from . import _checkpoint
+
+
+_STAGE = "export_evidence"
+
+
+def _handler(payload: dict[str, Any], deps: Mapping[str, Any]) -> dict[str, Any]:
+    session = deps.get("session")
+    store = deps.get("checkpoint_store")
+    bucket = deps.get("ingest_bucket", "praj-ingest")
+    if session is None or store is None:
+        raise ValueError(
+            "export_evidence stage requires session + checkpoint_store deps"
+        )
+
+    doc = DocumentRepo(session).get(payload["document_id"])
+    if doc is None:
+        raise ValueError(f"document {payload['document_id']} not found")
+
+    # H1 gate 1 — status.
+    if doc.status != "done":
+        payload["stage_result"] = {
+            "status": "needs_human",
+            "detail": f"doc.status={doc.status} (expected done)",
+            "needs_human": True,
+        }
+        return payload
+
+    # H1 gate 2 — no pending review for this document.
+    pending = [r for r in ReviewTaskRepo(session).pending() if r.document_id == doc.id]
+    if pending:
+        payload["stage_result"] = {
+            "status": "needs_human",
+            "detail": f"{len(pending)} pending reviews",
+            "needs_human": True,
+        }
+        return payload
+
+    # Compose the signed evidence bundle from the extract/recover checkpoint.
+    src = _checkpoint.read(
+        store, bucket, tenant_id=doc.tenant_id,
+        document_id=doc.id, stage="recover",
+    ) or _checkpoint.read(
+        store, bucket, tenant_id=doc.tenant_id,
+        document_id=doc.id, stage="extract",
+    ) or {}
+
+    _checkpoint.write(
+        store, bucket, tenant_id=doc.tenant_id,
+        document_id=doc.id, stage=_STAGE,
+        obj={
+            "document_id": doc.id,
+            "tenant_id": doc.tenant_id,
+            "schema_version": doc.schema_version,
+            "values": src.get("values", {}),
+            "pointers": src.get("pointers", {}),
+            "exported_from": "recover" if "strategy" in src else "extract",
+        },
+    )
+    payload["stage_result"] = {
+        "status": "ok", "detail": "exported", "needs_human": False,
+    }
+    return payload
+
+
+register_stage(_STAGE, _handler)

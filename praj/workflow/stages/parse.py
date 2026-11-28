@@ -1,0 +1,174 @@
+"""Parse stage — writes the parsed-blocks checkpoint.
+
+H2 — the ASL has a Choice upstream of this state that routes to either a
+sync invoke (``async_parse=False``, digital PDFs) or a
+``waitForTaskToken`` invoke (``async_parse=True``, Textract async start).
+
+Sync branch
+-----------
+The handler's job is only to persist the blocks it receives via
+``deps["blocks"]`` and return ``stage_result.status="ok"``.
+
+Async branch (``async_parse=True``)
+-----------------------------------
+The ASL supplies the SFN task token on ``payload["task_token"]`` (via
+``TaskToken.$ = "$$.Task.Token"``). The handler calls
+``textract.start_document_analysis`` against the S3 source, writes a
+``parse_pending.json`` checkpoint carrying ``{task_token, textract_job_id,
+tenant_id, document_id, started_at}``, and returns
+``stage_result.status="pending"``. The task token is **not** sent back
+to SFN from here — ``praj.workflow.textract_completion_handler`` does
+that when Textract fires SNS.
+
+Deps consumed:
+
+- ``checkpoint_store``, ``ingest_bucket``
+- ``blocks`` — sync branch only; list[Block] from the parser
+- ``parser_name`` — short identifier logged in the checkpoint
+- ``textract_client`` — async branch only; anything exposing
+  ``start_document_analysis(**kwargs)``
+- ``textract_sns_topic_arn`` — async branch only
+- ``textract_role_arn`` — async branch only
+"""
+from __future__ import annotations
+
+from datetime import datetime, timezone
+from typing import Any, Mapping
+
+from ..stage_dispatcher import register_stage
+from . import _checkpoint
+
+
+_STAGE = "parse"
+
+
+def _parse_s3_uri(uri: str) -> tuple[str, str]:
+    """``s3://bucket/key/with/slashes`` -> ``("bucket", "key/with/slashes")``."""
+    if not uri.startswith("s3://"):
+        raise ValueError(f"source_uri must be s3:// for async parse, got {uri!r}")
+    rest = uri[len("s3://"):]
+    if "/" not in rest:
+        raise ValueError(f"s3 uri missing key: {uri!r}")
+    bucket, key = rest.split("/", 1)
+    if not bucket or not key:
+        raise ValueError(f"malformed s3 uri: {uri!r}")
+    return bucket, key
+
+
+def _handler(payload: dict[str, Any], deps: Mapping[str, Any]) -> dict[str, Any]:
+    store = deps.get("checkpoint_store")
+    bucket = deps.get("ingest_bucket", "praj-ingest")
+    async_parse = bool(payload.get("async_parse", False))
+    tenant_id = payload["tenant_id"]
+    document_id = payload["document_id"]
+
+    if not async_parse:
+        blocks = deps.get("blocks") or []
+        parser_name = deps.get("parser_name", "unknown")
+        # H-PII-at-parse — mask default-on PII kinds before the blocks land
+        # in the checkpoint. Matches praj.workflow.run_pipeline (step 3).
+        from ...config import get_settings
+        from ...security import mask_blocks
+        if payload["kind"] in get_settings().pii_default_on_kinds and blocks:
+            blocks = mask_blocks(blocks)
+        if store is not None:
+            _checkpoint.write(
+                store,
+                bucket,
+                tenant_id=tenant_id,
+                document_id=document_id,
+                stage=_STAGE,
+                obj={
+                    "parser": parser_name,
+                    "block_count": len(blocks),
+                    "blocks": blocks,
+                    "async_parse": False,
+                },
+            )
+        payload["stage_result"] = {
+            "status": "ok",
+            "detail": f"parsed {len(blocks)} blocks (sync)",
+            "needs_human": False,
+        }
+        return payload
+
+    # Async branch — start Textract, write parse_pending checkpoint.
+    textract = deps.get("textract_client")
+    sns_topic = deps.get("textract_sns_topic_arn")
+    role_arn = deps.get("textract_role_arn")
+    if textract is None or not sns_topic or not role_arn:
+        raise ValueError(
+            "async parse requires textract_client, textract_sns_topic_arn, "
+            "textract_role_arn in deps"
+        )
+    source_uri = payload.get("source_uri")
+    if not source_uri:
+        raise ValueError("async parse requires payload['source_uri']")
+    src_bucket, src_key = _parse_s3_uri(source_uri)
+    task_token = payload.get("task_token")
+    if not task_token:
+        raise ValueError("async parse requires payload['task_token'] from SFN")
+
+    job_tag = f"{tenant_id}:{document_id}"
+    output_prefix = f"checkpoints/{tenant_id}/{document_id}/textract_raw/"
+    kwargs = {
+        "DocumentLocation": {"S3Object": {"Bucket": src_bucket, "Name": src_key}},
+        "FeatureTypes": ["TABLES", "FORMS"],
+        "NotificationChannel": {
+            "SNSTopicArn": sns_topic,
+            "RoleArn": role_arn,
+        },
+        "JobTag": job_tag,
+        "OutputConfig": {
+            "S3Bucket": bucket,
+            "S3KeyPrefix": output_prefix,
+        },
+        # ClientRequestToken is the idempotency key — Textract will dedupe
+        # retries with the same token within the same 5-minute window.
+        # shortcut: use the SFN task token directly; upgrade if we ever want
+        # a non-SFN idempotency key (e.g. SQS-driven re-runs).
+        "ClientRequestToken": task_token[:64],
+    }
+    # H — wrap the AWS call; re-raise as Praj.ParseFailed so the ASL's
+    # ParseAsync Catch routes correctly. Only the AWS error code (not the
+    # message) is carried forward so document text cannot leak via Cause.
+    try:
+        resp = textract.start_document_analysis(**kwargs) or {}
+    except Exception as exc:  # noqa: BLE001 — want any botocore ClientError
+        from ...errors import ParseFailed
+        code = "textract_failed"
+        aws_code = None
+        err = getattr(exc, "response", None)
+        if isinstance(err, dict):
+            aws_code = (err.get("Error") or {}).get("Code")
+        detail = aws_code or exc.__class__.__name__
+        raise ParseFailed(f"{code}:{detail}") from exc
+    job_id = resp.get("JobId", "")
+
+    if store is not None:
+        _checkpoint.write(
+            store,
+            bucket,
+            tenant_id=tenant_id,
+            document_id=document_id,
+            stage="parse_pending",
+            obj={
+                "task_token": task_token,
+                "textract_job_id": job_id,
+                "tenant_id": tenant_id,
+                "document_id": document_id,
+                "kind": payload.get("kind"),
+                "started_at": datetime.now(timezone.utc).isoformat(),
+            },
+        )
+
+    payload["stage_result"] = {
+        "status": "pending",
+        "detail": f"textract job {job_id} started",
+        "needs_human": False,
+    }
+    payload["textract_job_id"] = job_id
+    return payload
+
+
+register_stage(_STAGE, _handler)

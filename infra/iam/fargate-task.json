@@ -1,0 +1,139 @@
+{
+  "Version": "2012-10-17",
+  "_comment": "Least-privilege Fargate TASK role for the API container. Attach to the ECS task role. Enforces per-tenant S3 and Bedrock access via an aws:PrincipalTag/tenant_id condition — the task's principal carries the tenant it is serving. Resource ARNs are placeholders; the deployment runbook substitutes {Env}, {AccountId}, {Region}, and {TenantId}.",
+  "Statement": [
+    {
+      "Sid": "TenantScopedS3Read",
+      "Effect": "Allow",
+      "Action": [
+        "s3:GetObject",
+        "s3:GetObjectVersion",
+        "s3:GetObjectTagging"
+      ],
+      "Resource": [
+        "arn:aws:s3:::praj-{Env}-{AccountId}-ingest/*",
+        "arn:aws:s3:::praj-{Env}-{AccountId}-evidence/*"
+      ],
+      "Condition": {
+        "StringEquals": {
+          "s3:ExistingObjectTag/prajai:tenant": "${aws:PrincipalTag/tenant_id}"
+        }
+      }
+    },
+    {
+      "Sid": "TenantScopedS3Write",
+      "Effect": "Allow",
+      "Action": [
+        "s3:PutObject",
+        "s3:PutObjectTagging"
+      ],
+      "Resource": [
+        "arn:aws:s3:::praj-{Env}-{AccountId}-ingest/*",
+        "arn:aws:s3:::praj-{Env}-{AccountId}-evidence/*"
+      ],
+      "Condition": {
+        "StringEquals": {
+          "s3:RequestObjectTag/prajai:tenant": "${aws:PrincipalTag/tenant_id}"
+        }
+      }
+    },
+    {
+      "Sid": "S3ListBucketLimitedPrefix",
+      "Effect": "Allow",
+      "Action": "s3:ListBucket",
+      "Resource": [
+        "arn:aws:s3:::praj-{Env}-{AccountId}-ingest",
+        "arn:aws:s3:::praj-{Env}-{AccountId}-evidence"
+      ],
+      "Condition": {
+        "StringLike": {
+          "s3:prefix": [
+            "${aws:PrincipalTag/tenant_id}/*"
+          ]
+        }
+      }
+    },
+    {
+      "Sid": "BedrockInvokeTenantAllowlistedProfiles",
+      "Effect": "Allow",
+      "Action": [
+        "bedrock:InvokeModel",
+        "bedrock:InvokeModelWithResponseStream"
+      ],
+      "Resource": [
+        "arn:aws:bedrock:{Region}:{AccountId}:inference-profile/*"
+      ],
+      "Condition": {
+        "StringEquals": {
+          "aws:ResourceTag/prajai:tenant": "${aws:PrincipalTag/tenant_id}"
+        }
+      }
+    },
+    {
+      "Sid": "ApplyGuardrailIfConfigured",
+      "Effect": "Allow",
+      "Action": [
+        "bedrock:ApplyGuardrail"
+      ],
+      "Resource": "arn:aws:bedrock:{Region}:{AccountId}:guardrail/*"
+    },
+    {
+      "Sid": "EvidencePackSignOnly",
+      "Effect": "Allow",
+      "Action": [
+        "kms:Sign",
+        "kms:GetPublicKey"
+      ],
+      "Resource": "arn:aws:kms:{Region}:{AccountId}:key/*",
+      "Condition": {
+        "StringEquals": {
+          "aws:ResourceTag/prajai:tenant": "${aws:PrincipalTag/tenant_id}",
+          "aws:ResourceTag/prajai:purpose": "evidence-sign"
+        }
+      }
+    },
+    {
+      "Sid": "TenantCmkDataPath",
+      "Effect": "Allow",
+      "Action": [
+        "kms:Decrypt",
+        "kms:GenerateDataKey",
+        "kms:GenerateDataKeyWithoutPlaintext"
+      ],
+      "Resource": "arn:aws:kms:{Region}:{AccountId}:key/*",
+      "Condition": {
+        "StringEquals": {
+          "aws:ResourceTag/prajai:tenant": "${aws:PrincipalTag/tenant_id}"
+        }
+      }
+    },
+    {
+      "Sid": "ComprehendPii",
+      "Effect": "Allow",
+      "Action": [
+        "comprehend:DetectPiiEntities"
+      ],
+      "Resource": "*"
+    },
+    {
+      "Sid": "CostMetrics",
+      "Effect": "Allow",
+      "Action": "cloudwatch:PutMetricData",
+      "Resource": "*",
+      "Condition": {
+        "StringEquals": {
+          "cloudwatch:namespace": "Praj/Pipeline"
+        }
+      }
+    },
+    {
+      "Sid": "OpenTelemetryXRay",
+      "Effect": "Allow",
+      "Action": [
+        "xray:PutTraceSegments",
+        "xray:PutTelemetryRecords"
+      ],
+      "Resource": "*"
+    }
+  ]
+}

@@ -1,0 +1,96 @@
+{
+  "_comment": "Project-local settings for the Praj Document Intelligence autonomous workflow. Layers on top of global settings. Do not commit secrets here.",
+  "permissions": {
+    "allow": [
+      "Read",
+      "Grep",
+      "Glob",
+      "Edit",
+      "Write",
+      "Bash(ls:*)",
+      "Bash(pwd)",
+      "Bash(cat:*)",
+      "Bash(wc:*)",
+      "Bash(head:*)",
+      "Bash(tail:*)",
+      "Bash(echo:*)",
+      "Bash(mkdir -p:*)",
+      "Bash(python:*)",
+      "Bash(./.venv/Scripts/python.exe:*)",
+      "Bash(./.venv/Scripts/pip.exe list)",
+      "Bash(./.venv/Scripts/pip.exe show:*)",
+      "Bash(./.venv/Scripts/pip.exe install -r requirements.txt)",
+      "Bash(./.venv/Scripts/pytest.exe:*)",
+      "Bash(pytest:*)",
+      "Bash(ruff:*)",
+      "Bash(black --check:*)",
+      "Bash(mypy:*)",
+      "Bash(bandit -r:*)",
+      "Bash(git status)",
+      "Bash(git log:*)",
+      "Bash(git diff:*)",
+      "Bash(git show:*)",
+      "Bash(git branch)",
+      "Bash(git add:*)",
+      "Bash(git commit:*)",
+      "PowerShell(Get-ChildItem:*)",
+      "PowerShell(Get-Content:*)",
+      "PowerShell(Test-Path:*)",
+      "PowerShell(python:*)"
+    ],
+    "deny": [
+      "Bash(aws:*)",
+      "Bash(gcloud:*)",
+      "Bash(terraform:*)",
+      "Bash(cdk:*)",
+      "Bash(pulumi:*)",
+      "Bash(sam deploy:*)",
+      "Bash(sam sync:*)",
+      "Bash(serverless deploy:*)",
+      "Bash(sls deploy:*)",
+      "Bash(git push:*)",
+      "Bash(git remote add:*)",
+      "Bash(git remote set-url:*)",
+      "Bash(git reset --hard:*)",
+      "Bash(git clean -fd:*)",
+      "Bash(git clean -f:*)",
+      "Bash(rm -rf:*)",
+      "Bash(mkfs:*)",
+      "Bash(dd if=:*)",
+      "Bash(shutdown:*)",
+      "Bash(reboot:*)",
+      "Bash(halt:*)",
+      "Bash(docker push:*)",
+      "Bash(docker login:*)",
+      "Bash(npm publish:*)",
+      "Bash(twine upload:*)",
+      "Bash(gh pr create:*)",
+      "Bash(gh pr merge:*)",
+      "Bash(gh release create:*)",
+      "Bash(gh repo create:*)",
+      "Bash(PGPASSWORD=:*)",
+      "Bash(psql:*)",
+      "PowerShell(Remove-Item:*-Recurse:*-Force:*)"
+    ]
+  },
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash|PowerShell",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python \"C:/Documents/AIML/Praj_Document_Intelligence/.claude/hooks/deny-destructive.py\"",
+            "timeout": 5,
+            "statusMessage": "Autonomous-workflow deny-list check"
+          }
+        ]
+      }
+    ]
+  },
+  "autonomousWorkflow": {
+    "enabled": true,
+    "orchestrator": "praj-orchestrator",
+    "notes": "Interpretation of this key lives in the project CLAUDE.md and the praj-orchestrator agent. The harness itself only reads 'permissions' and 'hooks'; this key is a documentation marker for humans and agents reading the file."
+  }
+}

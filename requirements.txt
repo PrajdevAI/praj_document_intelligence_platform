@@ -1,0 +1,51 @@
+# Praj Document Intelligence — runtime dependencies.
+# Pinned to the versions available in the project .venv where possible; other
+# packages are the smallest set the book + v2 review name by component.
+#
+# AWS SDKs are listed because adapters import them; they do not run tests —
+# tests use local stubs. Install is for the user's own venv.
+
+# Already in venv (pinned loosely to major)
+pydantic>=2.14,<3
+dspy>=3.5,<4
+instructor>=1.17,<2
+openai>=3,<5
+httpx>=0.27            # modern name used by boto3 ecosystem too
+jsonschema>=4.26
+typer>=0.29
+rich>=14
+PyYAML>=6
+json_repair>=0.64
+
+# API + server
+fastapi>=0.115
+uvicorn[standard]>=0.32
+mangum==0.19.0                   # Lambda + API Gateway adapter for the FastAPI app
+python-multipart>=0.0.12    # file upload
+python-jose[cryptography]>=3.3   # local JWT stub
+
+# Data layer
+SQLAlchemy>=2.0
+alembic>=1.13
+pgvector>=0.3                # optional for Postgres; SQLite tests skip
+psycopg[binary]>=3.1         # postgres driver used by the `postgresql+psycopg://` URL (Lambda migrate + prod); arm64 wheels ship on PyPI
+
+# Parsing
+openpyxl>=3.1                # Excel path (book Ch.5)
+pypdf>=5.0                   # cheap PDF text probe before Docling/Textract
+# docling is heavy; install it manually when running Phase 1 (see runbook)
+
+# AWS adapters (not exercised by tests; stubs cover the test path)
+boto3>=1.34
+botocore>=1.34
+
+# Observability
+structlog>=24.1
+opentelemetry-api>=1.27
+opentelemetry-sdk>=1.27
+
+# Test + dev
+pytest>=8.3
+pytest-asyncio>=0.24
+httpx>=0.27
+moto[s3,sqs,sns]>=5.0        # local AWS mocks for later integration

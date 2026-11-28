@@ -1,0 +1,254 @@
+{
+  "Comment": "Praj Document Intelligence pipeline. Each Task invokes the Lambda stage-alias (:stage) with {action: stage:<name>, payload: <StagePayload>}. The :stage alias is distinct from :live (the HTTP API alias) so SFN can never hit user-facing traffic -- IAM denies :live explicitly (H4). State-graph matches Ch.4 'State-graph routing': Arrival -> Parse -> Classify -> Extract -> Verify -> (loop: Recover -> Verify up to 2) -> Persist -> ExportEvidence. All stages return an updated StagePayload; stages add scalars, never remove. FP-C3 (2026-11-29): this file is embedded verbatim into infra/cloudformation/main.yaml::DocumentPipeline.DefinitionString via Fn::Sub; the ${AppFunctionStageArn} token is resolved by CFN at stack-update time.",
+  "StartAt": "Arrival",
+  "TimeoutSeconds": 3600,
+  "States": {
+    "Arrival": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Parameters": {
+        "FunctionName": "${AppFunctionStageArn}",
+        "Payload": {
+          "action": "stage:arrival",
+          "payload.$": "$"
+        }
+      },
+      "ResultSelector": {"payload.$": "$.Payload"},
+      "ResultPath": "$",
+      "OutputPath": "$.payload",
+      "Retry": [
+        {
+          "ErrorEquals": ["Lambda.ServiceException", "Lambda.AWSLambdaException", "Lambda.SdkClientException", "Lambda.TooManyRequestsException"],
+          "IntervalSeconds": 2, "MaxAttempts": 3, "BackoffRate": 2.0
+        }
+      ],
+      "Next": "DedupeCheck"
+    },
+    "DedupeCheck": {
+      "Type": "Choice",
+      "Choices": [
+        {"Variable": "$.stage_result.status", "StringEquals": "dedup", "Next": "Done"}
+      ],
+      "Default": "ParseChoice"
+    },
+    "ParseChoice": {
+      "Comment": "H2 -- sync vs waitForTaskToken. Set payload.async_parse upstream (ingest Lambda) based on parser routing.",
+      "Type": "Choice",
+      "Choices": [
+        {"Variable": "$.async_parse", "BooleanEquals": true, "Next": "ParseAsync"}
+      ],
+      "Default": "ParseSync"
+    },
+    "ParseSync": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Parameters": {
+        "FunctionName": "${AppFunctionStageArn}",
+        "Payload": {"action": "stage:parse", "payload.$": "$"}
+      },
+      "ResultSelector": {"payload.$": "$.Payload"},
+      "OutputPath": "$.payload",
+      "Catch": [
+        {"ErrorEquals": ["Praj.ParseFailed"], "Next": "EnqueueReview", "ResultPath": "$.error"}
+      ],
+      "Next": "Classify"
+    },
+    "ParseAsync": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::lambda:invoke.waitForTaskToken",
+      "TimeoutSeconds": 900,
+      "Parameters": {
+        "FunctionName": "${AppFunctionStageArn}",
+        "Payload": {
+          "action": "stage:parse",
+          "payload.$": "$",
+          "task_token.$": "$$.Task.Token"
+        }
+      },
+      "ResultSelector": {"payload.$": "$"},
+      "OutputPath": "$.payload",
+      "Catch": [
+        {"ErrorEquals": ["Praj.ParseFailed", "States.Timeout"], "Next": "EnqueueReview", "ResultPath": "$.error"}
+      ],
+      "Next": "Classify"
+    },
+    "Classify": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Parameters": {
+        "FunctionName": "${AppFunctionStageArn}",
+        "Payload": {"action": "stage:classify", "payload.$": "$"}
+      },
+      "ResultSelector": {"payload.$": "$.Payload"},
+      "OutputPath": "$.payload",
+      "Next": "Extract"
+    },
+    "Extract": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Parameters": {
+        "FunctionName": "${AppFunctionStageArn}",
+        "Payload": {"action": "stage:extract", "payload.$": "$"}
+      },
+      "ResultSelector": {"payload.$": "$.Payload"},
+      "OutputPath": "$.payload",
+      "Retry": [
+        {"ErrorEquals": ["Praj.BedrockThrottled"],
+         "IntervalSeconds": 5, "MaxAttempts": 3, "BackoffRate": 2.0}
+      ],
+      "Catch": [
+        {"ErrorEquals": ["Praj.SpendCapExceeded"], "Next": "EnqueueReview", "ResultPath": "$.error"},
+        {"ErrorEquals": ["Praj.BedrockThrottled"], "Next": "IncrementAttemptOnExtractRetry", "ResultPath": "$.error"}
+      ],
+      "Next": "Verify"
+    },
+    "IncrementAttemptOnExtractRetry": {
+      "Comment": "X3 -- once SFN Retry exhausts, this Pass bumps attempt_no before routing to EnqueueReview so downstream sees the real attempt count.",
+      "Type": "Pass",
+      "Parameters": {
+        "document_id.$": "$.document_id",
+        "tenant_id.$": "$.tenant_id",
+        "schema_version.$": "$.schema_version",
+        "kind.$": "$.kind",
+        "attempt_no.$": "States.MathAdd($.attempt_no, 1)",
+        "recovery_attempted.$": "$.recovery_attempted",
+        "non_human_attempts.$": "$.non_human_attempts",
+        "stage_result.$": "$.stage_result",
+        "source_uri.$": "$.source_uri",
+        "file_hash.$": "$.file_hash",
+        "cost_ledger_ref.$": "$.cost_ledger_ref",
+        "async_parse.$": "$.async_parse"
+      },
+      "Next": "EnqueueReview"
+    },
+    "Verify": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Parameters": {
+        "FunctionName": "${AppFunctionStageArn}",
+        "Payload": {"action": "stage:verify", "payload.$": "$"}
+      },
+      "ResultSelector": {"payload.$": "$.Payload"},
+      "OutputPath": "$.payload",
+      "Catch": [
+        {"ErrorEquals": ["Praj.EvidenceMismatch", "Praj.ValidationFailed"],
+         "Next": "BumpNonHumanAttempts", "ResultPath": "$.error"},
+        {"ErrorEquals": ["Praj.SchemaVersionDrift"],
+         "Next": "EnqueueReview", "ResultPath": "$.error"}
+      ],
+      "Next": "Persist"
+    },
+    "BumpNonHumanAttempts": {
+      "Comment": "H -- SFN-side increment of non_human_attempts. Keeps the counter authoritative on the state-machine side instead of relying on the handler to mutate it (which raced with the raise path in verify.py).",
+      "Type": "Pass",
+      "Parameters": {
+        "document_id.$": "$.document_id",
+        "tenant_id.$": "$.tenant_id",
+        "schema_version.$": "$.schema_version",
+        "kind.$": "$.kind",
+        "attempt_no.$": "$.attempt_no",
+        "recovery_attempted.$": "$.recovery_attempted",
+        "non_human_attempts.$": "States.MathAdd($.non_human_attempts, 1)",
+        "stage_result.$": "$.stage_result",
+        "source_uri.$": "$.source_uri",
+        "file_hash.$": "$.file_hash",
+        "cost_ledger_ref.$": "$.cost_ledger_ref",
+        "async_parse.$": "$.async_parse"
+      },
+      "Next": "CheckAttemptLimit"
+    },
+    "CheckAttemptLimit": {
+      "Type": "Choice",
+      "Choices": [
+        {"Variable": "$.non_human_attempts", "NumericGreaterThanEquals": 2, "Next": "EnqueueReview"}
+      ],
+      "Default": "Recover"
+    },
+    "Recover": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Parameters": {
+        "FunctionName": "${AppFunctionStageArn}",
+        "Payload": {"action": "stage:recover", "payload.$": "$"}
+      },
+      "ResultSelector": {"payload.$": "$.Payload"},
+      "OutputPath": "$.payload",
+      "Catch": [
+        {"ErrorEquals": ["Praj.SpendCapExceeded", "Praj.NeedsHuman"],
+         "Next": "EnqueueReview", "ResultPath": "$.error"}
+      ],
+      "Next": "IncrementAttemptOnRecover"
+    },
+    "IncrementAttemptOnRecover": {
+      "Comment": "X3 -- bump attempt_no each time the recover ladder completes one iteration; the dispatcher still accepts attempt_no >= 1.",
+      "Type": "Pass",
+      "Parameters": {
+        "document_id.$": "$.document_id",
+        "tenant_id.$": "$.tenant_id",
+        "schema_version.$": "$.schema_version",
+        "kind.$": "$.kind",
+        "attempt_no.$": "States.MathAdd($.attempt_no, 1)",
+        "recovery_attempted.$": "$.recovery_attempted",
+        "non_human_attempts.$": "$.non_human_attempts",
+        "stage_result.$": "$.stage_result",
+        "source_uri.$": "$.source_uri",
+        "file_hash.$": "$.file_hash",
+        "cost_ledger_ref.$": "$.cost_ledger_ref",
+        "async_parse.$": "$.async_parse"
+      },
+      "Next": "Verify"
+    },
+    "Persist": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Parameters": {
+        "FunctionName": "${AppFunctionStageArn}",
+        "Payload": {"action": "stage:persist", "payload.$": "$"}
+      },
+      "ResultSelector": {"payload.$": "$.Payload"},
+      "OutputPath": "$.payload",
+      "Catch": [
+        {"ErrorEquals": ["Praj.SchemaVersionDrift"],
+         "Next": "EnqueueReview", "ResultPath": "$.error"}
+      ],
+      "Next": "ExportEvidence"
+    },
+    "ExportEvidence": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Parameters": {
+        "FunctionName": "${AppFunctionStageArn}",
+        "Payload": {"action": "stage:export_evidence", "payload.$": "$"}
+      },
+      "ResultSelector": {"payload.$": "$.Payload"},
+      "OutputPath": "$.payload",
+      "Next": "Done"
+    },
+    "EnqueueReview": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::lambda:invoke.waitForTaskToken",
+      "TimeoutSeconds": 86400,
+      "Parameters": {
+        "FunctionName": "${AppFunctionStageArn}",
+        "Payload": {
+          "action": "stage:enqueue_review",
+          "payload.$": "$",
+          "callback_token.$": "$$.Task.Token"
+        }
+      },
+      "Catch": [
+        {"ErrorEquals": ["Praj.ReviewRejected", "States.Timeout", "States.TaskFailed"],
+         "Next": "ReviewFailed", "ResultPath": "$.error"}
+      ],
+      "End": true
+    },
+    "ReviewFailed": {
+      "Type": "Fail",
+      "Error": "Praj.ReviewRejected",
+      "Cause": "Reviewer rejected or review timed out"
+    },
+    "Done": {
+      "Type": "Succeed"
+    }
+  }
+}

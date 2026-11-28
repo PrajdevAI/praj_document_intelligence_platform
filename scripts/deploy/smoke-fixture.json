@@ -1,0 +1,19 @@
+{
+  "document_id": "smoke-0000000000000000000000000001",
+  "tenant_id": "smoke-tenant",
+  "schema_version": 1,
+  "kind": "invoice",
+  "attempt_no": 1,
+  "recovery_attempted": [],
+  "non_human_attempts": 0,
+  "source_uri": "s3://praj-staging-INVALID-smoke/sample.pdf",
+  "file_hash": "smokehashsmokehashsmokehashsmokehashsmokehashsmokehashsmokeha",
+  "async_parse": false,
+  "mime_type": "application/pdf",
+  "cost_ledger_ref": "s3://praj-staging-INVALID-smoke/checkpoints/smoke-tenant/smoke-0000000000000000000000000001/ledger.json",
+  "stage_result": {
+    "status": "ok",
+    "detail": "smoke fixture",
+    "needs_human": false
+  }
+}

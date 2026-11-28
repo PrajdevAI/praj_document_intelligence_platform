@@ -1,0 +1,88 @@
+{
+  "Version": "2012-10-17",
+  "_comment": "Step Functions execution role for the document pipeline. This file is the authoritative reference; the identical policy is inlined into infra/cloudformation/main.yaml::SfnExecutionRole.Policies via Fn::Sub -- keep in sync. Each ASL Task invokes the Lambda stage-alias (:stage); an explicit Deny on :live (H4) means SFN can never reach user-facing API Gateway traffic even if a misconfigured ASL points there. Phase 9 (SEC-H4) -- layered enforcement: the IAM session tag applied by the IngestLambda via sts:TagSession before start_execution is the trust-boundary enforcement for S3 and KMS calls under the SFN execution role; the in-handler ensure_tenant_match in praj/workflow/stages/_checkpoint.py remains the in-process enforcement for Lambda stage handlers and all test execution paths. Neither alone is complete. See RUNBOOK Stage 5.6.",
+  "Statement": [
+    {
+      "Sid": "InvokeStageAlias",
+      "Effect": "Allow",
+      "Action": "lambda:InvokeFunction",
+      "Resource": "arn:aws:lambda:{Region}:{AccountId}:function:praj-{Env}-app:stage"
+    },
+    {
+      "Sid": "DenyLiveAliasH4",
+      "Effect": "Deny",
+      "Action": "lambda:InvokeFunction",
+      "Resource": "arn:aws:lambda:{Region}:{AccountId}:function:praj-{Env}-app:live"
+    },
+    {
+      "Sid": "ReadCheckpointsTenantScopedC9",
+      "Effect": "Allow",
+      "Action": [
+        "s3:GetObject",
+        "s3:GetObjectTagging"
+      ],
+      "Resource": "arn:aws:s3:::praj-{Env}-ingest/checkpoints/*",
+      "Condition": {
+        "StringEquals": {
+          "s3:ExistingObjectTag/prajai:tenant": "${aws:PrincipalTag/tenant_id}"
+        }
+      }
+    },
+    {
+      "Sid": "WriteCheckpoints",
+      "Effect": "Allow",
+      "Action": [
+        "s3:PutObject",
+        "s3:PutObjectTagging"
+      ],
+      "Resource": "arn:aws:s3:::praj-{Env}-ingest/checkpoints/*",
+      "Condition": {
+        "StringEquals": {
+          "s3:RequestObjectTag/prajai:tenant": "${aws:PrincipalTag/tenant_id}"
+        }
+      }
+    },
+    {
+      "Sid": "SendTaskResult",
+      "Effect": "Allow",
+      "Action": [
+        "states:SendTaskSuccess",
+        "states:SendTaskFailure",
+        "states:SendTaskHeartbeat"
+      ],
+      "Resource": "arn:aws:states:{Region}:{AccountId}:stateMachine:praj-{Env}-document-pipeline"
+    },
+    {
+      "Sid": "CloudWatchLogs",
+      "Effect": "Allow",
+      "Action": [
+        "logs:CreateLogDelivery",
+        "logs:GetLogDelivery",
+        "logs:UpdateLogDelivery",
+        "logs:DeleteLogDelivery",
+        "logs:ListLogDeliveries",
+        "logs:PutResourcePolicy",
+        "logs:DescribeResourcePolicies",
+        "logs:DescribeLogGroups"
+      ],
+      "Resource": "*"
+    },
+    {
+      "Sid": "XRayTracing",
+      "Effect": "Allow",
+      "Action": [
+        "xray:PutTraceSegments",
+        "xray:PutTelemetryRecords",
+        "xray:GetSamplingRules",
+        "xray:GetSamplingTargets"
+      ],
+      "Resource": "*"
+    },
+    {
+      "Sid": "AlertOnFailure",
+      "Effect": "Allow",
+      "Action": "sns:Publish",
+      "Resource": "arn:aws:sns:{Region}:{AccountId}:praj-{Env}-alerts"
+    }
+  ]
+}

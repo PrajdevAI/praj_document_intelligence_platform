@@ -1,0 +1,1155 @@
+<#
+.SYNOPSIS
+    Praj Document Intelligence -- operator-driven AWS deployment orchestrator
+    (Lambda container + API Gateway HTTP API, BYO private RDS).
+
+.DESCRIPTION
+    Repeatable, idempotent deployment driver for the Praj Document
+    Intelligence stack. AWS Lambda running the FastAPI app as a container
+    image, fronted by an API Gateway HTTP API, VPC-attached for private
+    RDS. ONE file, five actions: plan | apply | smoke | rollback |
+    destroy-logical-db. The script EXECUTES AWS calls locally on the
+    operator laptop; it is NEVER called from a Claude session (the project
+    deny-list blocks aws/docker). All secrets are pulled from AWS Secrets
+    Manager -- the script never accepts a plaintext password.
+
+    Compatibility: Windows PowerShell 5.1 and PowerShell 7+. No PS7-only
+    constructs are used (no `&&`, no `??`, no `?.`, no ternary `?:`).
+
+    Typical operator workflow:
+        pwsh ./deploy.ps1 -Action plan   -ParamsPath scripts/deploy/params.staging.json
+        pwsh ./deploy.ps1 -Action apply  -ParamsPath scripts/deploy/params.staging.json -ConfirmApply
+        pwsh ./deploy.ps1 -Action smoke  -ParamsPath scripts/deploy/params.staging.json
+
+.NOTES
+    ESTIMATED MONTHLY COSTS (Lambda container + API GW HTTP API, us-east-1, 10k docs/mo)
+    ------------------------------------------------------------------------------------
+    Lambda (arm64, 1024 MB, 10k docs x 15s avg) .......... $2 -- $4
+    Lambda (API GW requests, 10k/mo warm, 2k cold) ....... $1 -- $3
+    API Gateway HTTP API (10k reqs) ...................... $0.10 -- $1
+    ECR storage (single image, ~500 MB) .................. $0.05
+    VPC Interface Endpoints (4 endpoints, 1 AZ) .......... $29 -- $33   **biggest fixed cost**
+    KMS CMKs (2 symmetric + 1 RSA sign) .................. $3 -- $4
+    Secrets Manager (3 secrets) .......................... $1 -- $2
+    S3 (ingest + evidence, versioned, Object Lock) ....... $5 -- $20
+    CloudWatch (logs + metrics, 30-day retention) ........ $4 -- $10
+    Step Functions (10k executions) ...................... $3 -- $5
+    SQS + Lambda ingest trigger .......................... $1 -- $2
+    RDS (REUSED -- no incremental cost) ................... $0
+    Bedrock Claude-Haiku, 10k docs x 4k in + 1k out tok .. $20 -- $200  **variable**
+    ------------------------------------------------------------------------------------
+    TOTAL staging ........................................ $70 -- $285 / mo
+    ------------------------------------------------------------------------------------
+    Savings vs single-EC2 ................................ $45 -- $50 / mo
+    (Lambda cold-start adds ~800ms-2s to first request after idle;
+    for a SaaS API with steady traffic this is acceptable. If cold starts
+    hurt your UX, add provisioned concurrency = 1 for ~$12/mo per fn.)
+
+    RDS is shared with prod: the staging logical DB adds no fixed cost;
+    operator pays only for incremental IO/storage. Blast radius is
+    shared-cluster CPU/IO contention -- see RUNBOOK.md for mitigations.
+
+.PARAMETER Env
+    Environment name: dev | staging | prod.
+
+.PARAMETER Action
+    plan   -- validates inputs, lints template, creates no-execute change
+             set, prints resource-change list. Safe. No cost.
+    apply  -- builds + pushes the Lambda container image, executes the
+             change set from the last `plan` (must be < 24h old),
+             update-function-code to the new image, publish-version, and
+             rolls BOTH aliases forward: `:live` (API Gateway-facing) and
+             `:stage` (SFN stage-dispatcher target, H4 stage-first cutover
+             order — SFN flips to the new version first, then API Gateway
+             follows via the `:live` flip in the same apply). An operator
+             can split the two by setting StageAliasName in params JSON.
+             Requires -ConfirmApply.
+    smoke  -- fetches ApiEndpoint from the stack outputs, hits
+             /health and /openapi.json via HTTPS; optionally runs
+             integration tests locally.
+    rollback -- inspects stack events and prints operator guidance
+             (lambda alias rollback template + list-versions helper).
+    destroy-logical-db -- prints the non-prod SQL teardown; refuses to run.
+
+.PARAMETER ConfirmApply
+    Required for -Action apply. Belt-and-suspenders against accidental
+    execute-change-set.
+#>
+[CmdletBinding(SupportsShouldProcess = $true)]
+param(
+    [ValidateSet('dev','staging','prod')]
+    [string] $Env = 'staging',
+
+    [ValidateNotNullOrEmpty()]
+    [string] $StackName = "praj-$Env",
+
+    [ValidateNotNullOrEmpty()]
+    [string] $Region = 'us-east-1',
+
+    [ValidatePattern('^[0-9]{12}$')]
+    [string] $AccountId,
+
+    [string] $ImageTag,
+
+    [string] $TemplatePath = 'infra/cloudformation/main.yaml',
+
+    [string] $ParamsPath,
+
+    [switch] $BringYourOwnDb,
+
+    [string] $ExistingDbSecretArn,
+    [string] $ExistingDbClusterEndpoint,
+    [string] $ExistingDbSecurityGroupId,
+    [string] $ExistingDbName = 'praj_staging',
+
+    # Lambda passthrough overrides. Defaults match the CFN template.
+    [ValidateSet('true','false')]
+    [string] $CreateVpcEndpoints = 'true',
+
+    [string] $PrivateSubnetIds,
+
+    [ValidateSet('plan','apply','smoke','rollback','destroy-logical-db')]
+    [string] $Action = 'plan',
+
+    [ValidateSet('lambda','local')]
+    [string] $MigrateVia = 'lambda',
+
+    [switch] $SkipTests,
+    [switch] $ConfirmApply,
+    [switch] $Force,
+    # H — when set on -Action smoke, additionally start a real SFN
+    # execution from scripts/deploy/smoke-fixture.json and poll for
+    # SUCCEEDED with a 10-minute deadline. Off by default because it
+    # exercises the whole pipeline (incl. Bedrock) and takes minutes.
+    [switch] $RunSfnSmoke,
+    # Phase 9 -- operator-triggered DB migration. deploy.ps1 never runs
+    # psql; this flag invokes the app Lambda's `migrate` action. The
+    # auth_token is fetched from the MigrateTokenSecret at invoke time;
+    # this script never writes it to disk.
+    #
+    # DeployH-1 (2026-11-29): this flag is honoured only during
+    # -Action apply (via Invoke-Migrations). The smoke action is
+    # read-only -- passing -RunPostgresMigration to it is a no-op by
+    # design.
+    [switch] $RunPostgresMigration,
+    # Opt-in: invoke the orphan sweeper once as part of -Action smoke
+    # (when -RunSfnSmoke is also set). Default off so SFN smoke stays
+    # a pure read-only probe.
+    [switch] $RunSweeperSmoke,
+    # Belt-and-suspenders for destroy-logical-db against a mis-pointed
+    # cluster endpoint. Required IN ADDITION to the regex check below.
+    [switch] $IAmSureThisIsNotProd
+)
+
+# -------------------------------------------------------------------
+# NEVER accept a plaintext password here. If the operator supplies one
+# as a positional/invalid arg it will fall through to $args and we fail.
+# -------------------------------------------------------------------
+if ($args.Count -gt 0) {
+    Write-Error "Unrecognised arguments: $args. Plaintext credentials are not accepted -- use AWS Secrets Manager."
+    exit 1
+}
+
+# BringYourOwnDb defaults to $true (reuse existing) when not passed.
+if (-not $PSBoundParameters.ContainsKey('BringYourOwnDb')) {
+    $BringYourOwnDb = $true
+}
+
+$ErrorActionPreference = 'Stop'
+$script:LogPath = $null
+# JSON record of the last change set: { changeSetName, changeSetType,
+# stackStatus, createdAt }. Replaces the plain-text ARN file so the apply
+# phase knows whether to wait for stack-create-complete vs stack-update-complete.
+$script:ChangeSetFile = Join-Path (Get-Location) '.deploy/last-changeset.json'
+$script:OutputsFile   = Join-Path (Get-Location) '.deploy/outputs.json'
+
+# -------------------------------------------------------------------
+# Logging + helpers
+# -------------------------------------------------------------------
+function Initialize-Log {
+    $deployDir = Join-Path (Get-Location) '.deploy'
+    if (-not (Test-Path $deployDir)) {
+        New-Item -ItemType Directory -Path $deployDir -Force | Out-Null
+    }
+    $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
+    $script:LogPath = Join-Path $deployDir "log-$stamp.txt"
+    "=== deploy.ps1 run started $stamp (action=$Action env=$Env) ===" | Out-File -FilePath $script:LogPath -Encoding UTF8
+}
+
+function Write-Log {
+    param([string] $Message, [string] $Level = 'INFO')
+    $line = "[{0}] {1} {2}" -f (Get-Date -Format 'HH:mm:ss'), $Level, $Message
+    Add-Content -Path $script:LogPath -Value $line
+    if ($Level -eq 'ERROR') {
+        Write-Host $line -ForegroundColor Red
+    } elseif ($Level -eq 'WARN') {
+        Write-Host $line -ForegroundColor Yellow
+    } else {
+        Write-Host $line
+    }
+}
+
+function Redact-ArnForLog {
+    param([string] $Text)
+    if ([string]::IsNullOrEmpty($Text)) { return $Text }
+    # Redact anything after secret: in Secrets Manager ARNs, anything that
+    # looks like a password=xxx key=value pair, and any JSON auth_token
+    # field value (the migrate payload carries one).
+    $redacted = [regex]::Replace($Text, '(secret:[^\s:]+-)([A-Za-z0-9]+)', '$1REDACTED')
+    $redacted = [regex]::Replace($redacted, '(password|PGPASSWORD|token|auth_token)=\S+', '$1=REDACTED')
+    $redacted = [regex]::Replace($redacted, '"auth_token"\s*:\s*"[^"]*"', '"auth_token":"REDACTED"')
+    return $redacted
+}
+
+# -------------------------------------------------------------------
+# Invoke-Aws: ONE wrapper for every AWS CLI call. Captures stdout,
+# stderr, exit code; logs the redacted command; enforces a 120s timeout.
+#
+# PS 5.1 contract: ProcessStartInfo.ArgumentList is .NET-Core-only and is
+# NOT present on the .NET-Framework 4.x runtime shipped with Windows
+# PowerShell 5.1. We assemble a single Arguments string with per-token
+# quoting: tokens containing whitespace or a double quote are wrapped in
+# double quotes and any embedded " doubled per the Win32 CommandLineToArgvW
+# rule. This yields the same semantics as ArgumentList without the
+# runtime dependency.
+# -------------------------------------------------------------------
+function Invoke-Aws {
+    param(
+        [Parameter(Mandatory)] [string[]] $Arguments,
+        [int] $TimeoutSec = 120,
+        [switch] $AllowNonZero
+    )
+    $cmdLine = "aws " + ($Arguments -join ' ')
+    Write-Log (Redact-ArnForLog $cmdLine) 'CMD'
+
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = 'aws'
+    $quoted = $Arguments | ForEach-Object {
+        if ($_ -match '[\s"]') { '"' + ($_ -replace '"','""') + '"' } else { $_ }
+    }
+    $psi.Arguments = ($quoted -join ' ')
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError  = $true
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow  = $true
+
+    $proc = [System.Diagnostics.Process]::Start($psi)
+    $completed = $proc.WaitForExit($TimeoutSec * 1000)
+    if (-not $completed) {
+        try { $proc.Kill() } catch {}
+        Write-Log "aws call timed out after $TimeoutSec s" 'ERROR'
+        throw "aws call timed out: $cmdLine"
+    }
+    $stdout = $proc.StandardOutput.ReadToEnd()
+    $stderr = $proc.StandardError.ReadToEnd()
+    $exit   = $proc.ExitCode
+
+    if ($exit -ne 0 -and -not $AllowNonZero) {
+        Write-Log "aws exit=$exit stderr=$(Redact-ArnForLog $stderr)" 'ERROR'
+        throw "aws call failed: $cmdLine`n$stderr"
+    }
+
+    return [pscustomobject]@{
+        ExitCode = $exit
+        Stdout   = $stdout
+        Stderr   = $stderr
+    }
+}
+
+# -------------------------------------------------------------------
+# Secret-shape describe: never prints the password; only the key shape.
+# -------------------------------------------------------------------
+function Assert-SecretShape {
+    param([string] $SecretArn)
+    $r = Invoke-Aws -Arguments @('secretsmanager','describe-secret','--secret-id',$SecretArn,'--region',$Region)
+    if (-not $r.Stdout) { throw "describe-secret returned empty payload for $SecretArn" }
+    # Now fetch the value, parse the shape ONLY -- never print the password.
+    $v = Invoke-Aws -Arguments @('secretsmanager','get-secret-value','--secret-id',$SecretArn,'--region',$Region,'--query','SecretString','--output','text')
+    $secret = $v.Stdout | ConvertFrom-Json
+    $required = @('username','host','port','dbname')
+    foreach ($k in $required) {
+        if (-not ($secret.PSObject.Properties.Name -contains $k)) {
+            throw "Secret $SecretArn is missing required key '$k' (shape check)."
+        }
+    }
+    $keys = ($secret.PSObject.Properties.Name) -join ', '
+    Write-Log "Secret OK. Has keys: $keys" 'INFO'
+    return $secret
+}
+
+# -------------------------------------------------------------------
+# Phase 1 -- Preflight
+# -------------------------------------------------------------------
+function Invoke-Preflight {
+    Write-Log "Preflight: PowerShell $($PSVersionTable.PSVersion) on $($PSVersionTable.Platform)" 'INFO'
+
+    $tools = @{
+        aws        = 'aws'
+        docker     = 'docker'
+        python     = './.venv/Scripts/python.exe'
+        alembic    = './.venv/Scripts/alembic.exe'
+        pytest     = './.venv/Scripts/pytest.exe'
+        cfnlint    = './.venv/Scripts/cfn-lint.exe'
+    }
+    foreach ($name in $tools.Keys) {
+        $path = $tools[$name]
+        if ($path.StartsWith('./')) {
+            if (-not (Test-Path $path)) {
+                throw "Preflight: missing tool $name at $path"
+            }
+        } else {
+            $cmd = Get-Command $path -ErrorAction SilentlyContinue
+            if (-not $cmd) {
+                throw "Preflight: tool $name not on PATH"
+            }
+        }
+    }
+    Write-Log "Preflight: all tools present" 'INFO'
+
+    # AccountId check
+    if (-not $AccountId) {
+        throw "Preflight: -AccountId is required (or set via -ParamsPath)."
+    }
+    $caller = Invoke-Aws -Arguments @('sts','get-caller-identity','--region',$Region)
+    $ident = $caller.Stdout | ConvertFrom-Json
+    if ($ident.Account -ne $AccountId) {
+        throw "Preflight: current AWS creds account = $($ident.Account), expected = $AccountId. Refusing to proceed."
+    }
+    Write-Log "Preflight: STS caller account matches ($AccountId)" 'INFO'
+
+    # Region reachability
+    [void](Invoke-Aws -Arguments @('ec2','describe-regions','--region',$Region,'--query','Regions[?RegionName==`'+ $Region +'`]','--output','text'))
+    Write-Log "Preflight: region $Region responsive" 'INFO'
+
+    # Template exists + validate-template + cfn-lint
+    if (-not (Test-Path $TemplatePath)) {
+        throw "Preflight: template not found at $TemplatePath"
+    }
+    [void](Invoke-Aws -Arguments @('cloudformation','validate-template','--template-body',"file://$TemplatePath",'--region',$Region))
+    Write-Log "Preflight: validate-template OK" 'INFO'
+
+    $lintCmd = './.venv/Scripts/cfn-lint.exe'
+    $lintResult = & $lintCmd $TemplatePath 2>&1
+    if ($LASTEXITCODE -ne 0) {
+        Write-Log "cfn-lint failed: $lintResult" 'ERROR'
+        throw "Preflight: cfn-lint non-zero on $TemplatePath"
+    }
+    Write-Log "Preflight: cfn-lint clean" 'INFO'
+
+    # BYO-RDS required inputs
+    if ($BringYourOwnDb) {
+        foreach ($p in @('ExistingDbSecretArn','ExistingDbClusterEndpoint','ExistingDbSecurityGroupId','ExistingDbName')) {
+            $v = (Get-Variable -Name $p -Scope Script -ErrorAction SilentlyContinue).Value
+            if ([string]::IsNullOrEmpty($v)) {
+                $v = (Get-Variable -Name $p -ErrorAction SilentlyContinue).Value
+            }
+            if ([string]::IsNullOrEmpty($v)) {
+                throw "Preflight: -BringYourOwnDb is set; $p must be non-empty."
+            }
+        }
+        Write-Log "Preflight: BYO-RDS inputs present" 'INFO'
+        [void](Assert-SecretShape -SecretArn $ExistingDbSecretArn)
+    }
+}
+
+# -------------------------------------------------------------------
+# Phase 2 -- Parameter validation + ImageTag resolution
+# -------------------------------------------------------------------
+function Resolve-Parameters {
+    if ($ParamsPath) {
+        if (-not (Test-Path $ParamsPath)) {
+            throw "Params file not found: $ParamsPath"
+        }
+        $pj = Get-Content $ParamsPath -Raw | ConvertFrom-Json
+        # Only set script-level vars that are not already explicitly set.
+        foreach ($prop in $pj.PSObject.Properties) {
+            $name = $prop.Name
+            if (-not $PSBoundParameters.ContainsKey($name)) {
+                try {
+                    Set-Variable -Name $name -Value $prop.Value -Scope 1
+                } catch {
+                    Write-Log "Params file key '$name' not a known parameter -- ignoring" 'WARN'
+                }
+            }
+        }
+    }
+
+    if (-not $script:ImageTag -and -not $ImageTag) {
+        $gitSha = (git rev-parse --short HEAD 2>$null)
+        if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($gitSha)) {
+            $gitSha = 'dev-' + (Get-Date -Format 'yyyyMMddHHmm')
+        }
+        $script:ImageTag = $gitSha.Trim()
+    } elseif (-not $script:ImageTag) {
+        $script:ImageTag = $ImageTag
+    }
+    $script:EcrRepo = "$AccountId.dkr.ecr.$Region.amazonaws.com/praj-api"
+    Write-Log "Resolved ImageTag=$($script:ImageTag) EcrRepo=$($script:EcrRepo)" 'INFO'
+}
+
+# -------------------------------------------------------------------
+# Phase 3 -- Package app (docker build + push). Plan: print only. Apply: run.
+# -------------------------------------------------------------------
+function Invoke-Package {
+    param([string] $Mode)  # 'plan' or 'apply'
+
+    # Lambda target of the multi-stage Dockerfile. arm64 is the CFN pin;
+    # build on an arm64 host OR pass --platform linux/arm64 explicitly.
+    $buildCmd = "docker build --platform linux/arm64 --target lambda -f docker/Dockerfile -t praj-api-lambda:$($script:ImageTag) ."
+    $loginCmd = "aws ecr get-login-password --region $Region | docker login --username AWS --password-stdin $($script:EcrRepo)"
+    $tagCmd   = "docker tag praj-api-lambda:$($script:ImageTag) $($script:EcrRepo):$($script:ImageTag)"
+    $pushCmd  = "docker push $($script:EcrRepo):$($script:ImageTag)"
+
+    if ($Mode -eq 'plan') {
+        Write-Host ""
+        Write-Host "---- Lambda image build/push plan (would run on apply) ----"
+        Write-Host $buildCmd
+        Write-Host $loginCmd
+        Write-Host $tagCmd
+        Write-Host $pushCmd
+        Write-Host "-----------------------------------------------------------"
+        Write-Log "Package: printed plan only" 'INFO'
+        return
+    }
+
+    # Apply path -- execute. Operator must have Docker daemon running.
+    Write-Log "Package: docker build (lambda target, arm64)" 'INFO'
+    & docker build --platform linux/arm64 --target lambda -f docker/Dockerfile -t "praj-api-lambda:$($script:ImageTag)" .
+    if ($LASTEXITCODE -ne 0) { throw "docker build failed" }
+
+    Write-Log "Package: ECR login" 'INFO'
+    $pw = (Invoke-Aws -Arguments @('ecr','get-login-password','--region',$Region)).Stdout.Trim()
+    $pw | & docker login --username AWS --password-stdin $script:EcrRepo
+    if ($LASTEXITCODE -ne 0) { throw "ECR login failed" }
+    Remove-Variable pw
+
+    & docker tag "praj-api-lambda:$($script:ImageTag)" "$($script:EcrRepo):$($script:ImageTag)"
+    if ($LASTEXITCODE -ne 0) { throw "docker tag failed" }
+
+    & docker push "$($script:EcrRepo):$($script:ImageTag)"
+    if ($LASTEXITCODE -ne 0) { throw "docker push failed" }
+    Write-Log "Package: image $($script:EcrRepo):$($script:ImageTag) pushed" 'INFO'
+}
+
+# -------------------------------------------------------------------
+# Phase 4 -- CFN change-set preview (plan)
+# -------------------------------------------------------------------
+function Get-ParameterOverrides {
+    # Build "Key=Value" pairs the CLI accepts.
+    $imageUri = "$($script:EcrRepo):$($script:ImageTag)"
+    $kv = @(
+        "Env=$Env",
+        "BringYourOwnDb=$(if ($BringYourOwnDb) { 'true' } else { 'false' })",
+        "CreateVpcEndpoints=$CreateVpcEndpoints",
+        "ImageUri=$imageUri"
+    )
+    if (-not [string]::IsNullOrEmpty($PrivateSubnetIds)) {
+        $kv += "PrivateSubnetIds=$PrivateSubnetIds"
+    }
+    if ($BringYourOwnDb) {
+        $kv += "ExistingDbClusterEndpoint=$ExistingDbClusterEndpoint"
+        $kv += "ExistingDbSecretArn=$ExistingDbSecretArn"
+        $kv += "ExistingDbSecurityGroupId=$ExistingDbSecurityGroupId"
+        $kv += "ExistingDbName=$ExistingDbName"
+    }
+    return $kv
+}
+
+function Get-StackState {
+    # Returns @{ Exists=$true/$false; Status='...' } without throwing on
+    # ValidationError "Stack with id ... does not exist".
+    $d = Invoke-Aws -Arguments @('cloudformation','describe-stacks','--stack-name',$StackName,'--region',$Region,'--output','json') -AllowNonZero
+    if ($d.ExitCode -ne 0) {
+        if ($d.Stderr -match 'does not exist') {
+            return @{ Exists = $false; Status = $null }
+        }
+        throw "describe-stacks failed: $($d.Stderr)"
+    }
+    $status = (($d.Stdout | ConvertFrom-Json).Stacks[0]).StackStatus
+    return @{ Exists = $true; Status = $status }
+}
+
+function Wait-ChangeSet {
+    param([string] $ChangeSetName, [int] $TimeoutSec = 180)
+    $deadline = (Get-Date).AddSeconds($TimeoutSec)
+    while ((Get-Date) -lt $deadline) {
+        $r = Invoke-Aws -Arguments @('cloudformation','describe-change-set','--change-set-name',$ChangeSetName,'--stack-name',$StackName,'--region',$Region,'--output','json') -AllowNonZero
+        if ($r.ExitCode -ne 0) { throw "describe-change-set failed: $($r.Stderr)" }
+        $obj = $r.Stdout | ConvertFrom-Json
+        if ($obj.Status -eq 'CREATE_COMPLETE') { return $obj }
+        if ($obj.Status -eq 'FAILED') {
+            # FAILED with reason "didn't contain changes" is a benign no-op.
+            return $obj
+        }
+        Start-Sleep -Seconds 3
+    }
+    throw "change set $ChangeSetName did not finalise within ${TimeoutSec}s"
+}
+
+function Invoke-Plan {
+    $state = Get-StackState
+    $changeSetType = if ($state.Exists) { 'UPDATE' } else { 'CREATE' }
+    $changeSetName = "praj-$Env-cs-" + (Get-Date -Format 'yyyyMMddHHmmss')
+    $overrides = Get-ParameterOverrides
+
+    # aws cloudformation create-change-set accepts parameters as
+    # ParameterKey=..,ParameterValue=.. pairs, not Key=Value. Build both.
+    $paramPairs = @()
+    foreach ($kv in $overrides) {
+        $eq = $kv.IndexOf('=')
+        $k = $kv.Substring(0, $eq)
+        $v = $kv.Substring($eq + 1)
+        $paramPairs += "ParameterKey=$k,ParameterValue=$v"
+    }
+
+    Write-Log "Plan: creating ${changeSetType} change set $changeSetName (stack exists=$($state.Exists))" 'INFO'
+    $args = @('cloudformation','create-change-set',
+              '--stack-name', $StackName,
+              '--change-set-name', $changeSetName,
+              '--change-set-type', $changeSetType,
+              '--template-body', "file://$TemplatePath",
+              '--capabilities','CAPABILITY_IAM','CAPABILITY_NAMED_IAM',
+              '--region', $Region,
+              '--parameters') + $paramPairs
+
+    $r = Invoke-Aws -Arguments $args
+    if (-not $r.Stdout) { throw "Plan: create-change-set returned no stdout" }
+
+    $cs = Wait-ChangeSet -ChangeSetName $changeSetName
+    if ($cs.Status -eq 'FAILED') {
+        if ($cs.StatusReason -match "didn't contain changes|No updates are to be performed") {
+            Write-Log "Plan: no changes to deploy (benign)" 'INFO'
+        } else {
+            throw "Plan: change set FAILED: $($cs.StatusReason)"
+        }
+    }
+
+    # Persist as JSON so apply knows the type.
+    $record = @{
+        changeSetName = $changeSetName
+        changeSetArn  = $cs.ChangeSetId
+        changeSetType = $changeSetType
+        stackStatus   = $state.Status
+        createdAt     = (Get-Date).ToString('o')
+    }
+    ($record | ConvertTo-Json -Compress) | Out-File -FilePath $script:ChangeSetFile -Encoding UTF8
+    Write-Log "Plan: change set $changeSetName (type=$changeSetType) saved to $($script:ChangeSetFile)" 'INFO'
+
+    $changes = $cs.Changes
+    Write-Host ""
+    Write-Host "---- Resource changes ($($changes.Count)) ----"
+    foreach ($c in $changes) {
+        $rc = $c.ResourceChange
+        Write-Host (" {0,-8} {1,-40} {2}" -f $rc.Action, $rc.LogicalResourceId, $rc.Replacement)
+    }
+    Write-Host "----------------------------------------"
+}
+
+# -------------------------------------------------------------------
+# Phase 5 -- Infra deploy (apply)
+# -------------------------------------------------------------------
+function Wait-LambdaUpdateComplete {
+    param([string] $FunctionName, [int] $TimeoutSec = 120)
+    $deadline = (Get-Date).AddSeconds($TimeoutSec)
+    while ((Get-Date) -lt $deadline) {
+        $r = Invoke-Aws -Arguments @('lambda','get-function','--function-name',$FunctionName,'--region',$Region,'--output','json')
+        $cfg = ($r.Stdout | ConvertFrom-Json).Configuration
+        if ($cfg.LastUpdateStatus -eq 'Successful') { return $cfg }
+        if ($cfg.LastUpdateStatus -eq 'Failed') {
+            throw "lambda update failed: $($cfg.LastUpdateStatusReason)"
+        }
+        Start-Sleep -Seconds 3
+    }
+    throw "lambda update did not complete within ${TimeoutSec}s"
+}
+
+function Invoke-Apply {
+    if (-not $ConfirmApply) {
+        throw "Apply: -ConfirmApply is required to execute the change set."
+    }
+    if (-not (Test-Path $script:ChangeSetFile)) {
+        throw "Apply: $($script:ChangeSetFile) not found -- run -Action plan first."
+    }
+    $fi = Get-Item $script:ChangeSetFile
+    $ageHours = ((Get-Date) - $fi.LastWriteTime).TotalHours
+    if ($ageHours -gt 24) {
+        throw "Apply: $($script:ChangeSetFile) is $([math]::Round($ageHours,1))h old -- refusing. Re-run -Action plan."
+    }
+    $csRec = Get-Content $script:ChangeSetFile -Raw | ConvertFrom-Json
+    $csName = $csRec.changeSetName
+    $csType = $csRec.changeSetType
+
+    # B3: re-validate the change set is still executable. A stale or already-
+    # consumed change set should be refused, and an empty change set is a
+    # clean exit 0.
+    $d = Invoke-Aws -Arguments @('cloudformation','describe-change-set','--change-set-name',$csName,'--stack-name',$StackName,'--region',$Region,'--output','json')
+    $obj = $d.Stdout | ConvertFrom-Json
+    # Trust the ARN recorded at plan time, not just the local file mtime.
+    if ($csRec.changeSetArn -and $obj.ChangeSetId -and $obj.ChangeSetId -ne $csRec.changeSetArn) {
+        throw "Apply: change set ARN drift. plan=$($csRec.changeSetArn) live=$($obj.ChangeSetId). Re-run plan."
+    }
+    if ($obj.Status -eq 'FAILED' -and $obj.StatusReason -match "didn't contain changes|No updates are to be performed") {
+        Write-Log "Apply: no changes, nothing to apply" 'INFO'
+        return
+    }
+    if ($obj.ExecutionStatus -ne 'AVAILABLE') {
+        throw "Apply: change set execution status = $($obj.ExecutionStatus), expected AVAILABLE. Re-run plan."
+    }
+    if ($obj.Status -notin @('CREATE_COMPLETE','UPDATE_COMPLETE_CLEANUP_IN_PROGRESS')) {
+        throw "Apply: change set status = $($obj.Status), not executable."
+    }
+
+    # Also assert the stack's own status is terminal before we try to
+    # execute. REVIEW_IN_PROGRESS is the first-time CREATE pre-execute
+    # state, so it is allowed; anything else *_IN_PROGRESS or *_FAILED
+    # means a concurrent change is running or the stack is wedged.
+    $okStatuses = @('CREATE_COMPLETE','UPDATE_COMPLETE','UPDATE_ROLLBACK_COMPLETE','REVIEW_IN_PROGRESS')
+    $ds = Invoke-Aws -Arguments @('cloudformation','describe-stacks','--stack-name',$StackName,'--region',$Region,'--output','json') -AllowNonZero
+    if ($ds.ExitCode -eq 0) {
+        $liveStatus = (($ds.Stdout | ConvertFrom-Json).Stacks[0]).StackStatus
+        if ($liveStatus -notin $okStatuses) {
+            throw "Apply: stack status = $liveStatus, not in allow list $($okStatuses -join ','). Refusing."
+        }
+    }
+
+    Write-Log "Apply: executing ${csType} change set $csName" 'INFO'
+    [void](Invoke-Aws -Arguments @('cloudformation','execute-change-set','--change-set-name',$csName,'--stack-name',$StackName,'--region',$Region))
+
+    $waitCmd = if ($csType -eq 'CREATE') { 'stack-create-complete' } else { 'stack-update-complete' }
+    Write-Log "Apply: waiting for $waitCmd (long-running)" 'INFO'
+    $waitResult = Invoke-Aws -Arguments @('cloudformation','wait',$waitCmd,'--stack-name',$StackName,'--region',$Region) -TimeoutSec 1800 -AllowNonZero
+    if ($waitResult.ExitCode -ne 0) {
+        # Dump the last 10 failed events to help the operator diagnose.
+        $ev = Invoke-Aws -Arguments @('cloudformation','describe-stack-events','--stack-name',$StackName,'--max-items','20','--region',$Region,'--output','json') -AllowNonZero
+        if ($ev.ExitCode -eq 0) {
+            $failed = (($ev.Stdout | ConvertFrom-Json).StackEvents | Where-Object { $_.ResourceStatus -match 'FAIL' } | Select-Object -First 10)
+            foreach ($e in $failed) {
+                Write-Log ("stack-event {0,-30} {1,-25} {2}" -f $e.LogicalResourceId, $e.ResourceStatus, $e.ResourceStatusReason) 'ERROR'
+            }
+        }
+        throw "Apply: $waitCmd failed"
+    }
+
+    $outs = Invoke-Aws -Arguments @('cloudformation','describe-stacks','--stack-name',$StackName,'--query','Stacks[0].Outputs','--region',$Region,'--output','json')
+    $outs.Stdout | Out-File -FilePath $script:OutputsFile -Encoding UTF8
+    Write-Log "Apply: outputs written to $($script:OutputsFile)" 'INFO'
+
+    # B1: Lambda + alias safety.
+    # 1) Capture the current CodeSha256 BEFORE update-function-code.
+    # 2) update-function-code WITHOUT --publish (we publish explicitly only
+    #    if the image sha actually changed).
+    # 3) Poll get-function until LastUpdateStatus=Successful.
+    # 4) Compare new vs old sha; if unchanged, keep the alias where it is.
+    # 5) If changed, publish-version with a dated description and flip
+    #    alias live to the new version.
+    # The API Gateway integration references the alias ARN by name
+    # (IntegrationUri: !Ref AppFunctionAlias → ...:function:<fn>:live), so
+    # flipping the alias is sufficient; the integration URI itself does not
+    # need re-POSTing.
+    $outputs = $outs.Stdout | ConvertFrom-Json
+    $fnName = ($outputs | Where-Object { $_.OutputKey -eq 'FunctionName' }).OutputValue
+    if ([string]::IsNullOrEmpty($fnName)) { throw "Apply: FunctionName missing from outputs" }
+    $imageUri = "$($script:EcrRepo):$($script:ImageTag)"
+
+    $before = Invoke-Aws -Arguments @('lambda','get-function-configuration','--function-name',$fnName,'--region',$Region,'--output','json')
+    $oldSha = ($before.Stdout | ConvertFrom-Json).CodeSha256
+    $oldArn = ($before.Stdout | ConvertFrom-Json).FunctionArn
+    Write-Log "Apply: function $fnName current sha $($oldSha.Substring(0,12))... arn ends $($oldArn.Substring($oldArn.Length - 8))" 'INFO'
+
+    # Capture the NEW sha from update-function-code's own response -- this
+    # is authoritative and avoids the stale-read race where a poll sees the
+    # PRIOR update's Successful status. The AWS waiter below is the
+    # purpose-built sync for "last update is done".
+    Write-Log "Apply: update-function-code -> $imageUri" 'INFO'
+    $upd = Invoke-Aws -Arguments @('lambda','update-function-code','--function-name',$fnName,'--image-uri',$imageUri,'--region',$Region,'--output','json')
+    $newSha = ($upd.Stdout | ConvertFrom-Json).CodeSha256
+
+    [void](Invoke-Aws -Arguments @('lambda','wait','function-updated','--function-name',$fnName,'--region',$Region) -TimeoutSec 600)
+    Write-Log "Apply: function-updated waiter returned, new sha $($newSha.Substring(0,12))..." 'INFO'
+
+    if ($newSha -eq $oldSha) {
+        Write-Log "image sha unchanged; alias retained at current version" 'INFO'
+        return
+    }
+
+    $shortSha = $newSha.Substring(0, 12)
+    $desc = "deploy " + (Get-Date -Format 'yyyyMMdd-HHmmss') + " sha=$shortSha"
+    $verResult = Invoke-Aws -Arguments @('lambda','publish-version','--function-name',$fnName,'--description',$desc,'--region',$Region,'--output','json')
+    $newVersion = ($verResult.Stdout | ConvertFrom-Json).Version
+    Write-Log "Apply: publish-version -> $newVersion" 'INFO'
+
+    # H — flip :stage FIRST, then :live. Two reasons:
+    # (1) SFN Deny on :live means SFN only ever hits :stage, so :stage must
+    #     point at the new version before any in-flight SFN execution picks up;
+    # (2) if :stage flip fails, we never advance :live and API Gateway keeps
+    #     serving the known-good version. Flipping :live first would leave a
+    #     window where API Gateway serves new code while SFN still invokes old.
+    $stageAliasName = 'stage'
+    if ($ParamsPath -and (Test-Path $ParamsPath)) {
+        try {
+            $params = Get-Content $ParamsPath -Raw | ConvertFrom-Json
+            if ($params.StageAliasName) { $stageAliasName = [string]$params.StageAliasName }
+        } catch { }
+    }
+    [void](Invoke-Aws -Arguments @('lambda','update-alias','--function-name',$fnName,'--name',$stageAliasName,'--function-version',$newVersion,'--region',$Region))
+    Write-Log "Apply: alias $stageAliasName -> version $newVersion (SFN stage target, flipped first)" 'INFO'
+
+    [void](Invoke-Aws -Arguments @('lambda','update-alias','--function-name',$fnName,'--name','live','--function-version',$newVersion,'--region',$Region))
+    Write-Log "Apply: alias live -> version $newVersion" 'INFO'
+}
+
+# -------------------------------------------------------------------
+# Phase 6 -- DB migrations
+# -------------------------------------------------------------------
+function Invoke-Migrations {
+    # Default path: invoke the deployed Lambda with {"action":"migrate"}.
+    # The function runs alembic.command.upgrade(cfg, "head") against the same
+    # DB URL the FastAPI app resolves. This is the only path that works
+    # without a VPN -- the RDS lives in a private subnet, so the operator
+    # laptop cannot reach it directly.
+    if ($MigrateVia -eq 'lambda') {
+        if (-not (Test-Path $script:OutputsFile)) {
+            throw "Migrations: $($script:OutputsFile) not found -- run -Action apply first."
+        }
+        $outputs = Get-Content $script:OutputsFile -Raw | ConvertFrom-Json
+        $fnName = ($outputs | Where-Object { $_.OutputKey -eq 'FunctionName' }).OutputValue
+        if ([string]::IsNullOrEmpty($fnName)) { throw "Migrations: FunctionName missing from outputs" }
+        $migArn = ($outputs | Where-Object { $_.OutputKey -eq 'MigrateTokenSecretArn' }).OutputValue
+        if ([string]::IsNullOrEmpty($migArn)) { throw "Migrations: MigrateTokenSecretArn missing from outputs (stack out of date?)" }
+
+        # Fetch the migrate token from Secrets Manager and embed it into
+        # the payload. The token is scrubbed from log output by
+        # Redact-ArnForLog's "auth_token" rule.
+        $respFile = Join-Path (Get-Location) '.deploy/migrate-response.json'
+        $inv = $null
+        $tokRes = Invoke-Aws -Arguments @('secretsmanager','get-secret-value','--secret-id',$migArn,'--region',$Region,'--query','SecretString','--output','text')
+        try {
+            $tokJson = $tokRes.Stdout | ConvertFrom-Json
+            $migToken = $tokJson.migrate_token
+            if ([string]::IsNullOrEmpty($migToken)) { throw "Migrations: migrate_token key missing from secret" }
+
+            # Invoke the UNQUALIFIED function ARN, not :live. The handler
+            # refuses migrate events that arrive via :live (API-Gateway-
+            # reachable alias) as belt-and-suspenders against mis-routing.
+            Write-Log "Migrations: invoking $fnName (action=migrate, unqualified)" 'INFO'
+            $payloadObj = @{ action = 'migrate'; auth_token = $migToken }
+            $payload = ($payloadObj | ConvertTo-Json -Compress)
+            $inv = Invoke-Aws -Arguments @('lambda','invoke',
+                '--function-name', $fnName,
+                '--payload', $payload,
+                '--cli-binary-format', 'raw-in-base64-out',
+                '--region', $Region,
+                '--output', 'json',
+                $respFile) -TimeoutSec 900 -AllowNonZero
+        } finally {
+            # Scrub the plaintext token from process memory promptly.
+            $migToken = $null
+            $tokJson = $null
+            $tokRes = $null
+            $payload = $null
+            $payloadObj = $null
+        }
+
+        if ($inv.ExitCode -ne 0) {
+            throw "Migrations: lambda invoke exited $($inv.ExitCode): $($inv.Stderr)"
+        }
+        $meta = $inv.Stdout | ConvertFrom-Json
+        if ($meta.FunctionError) {
+            $body = if (Test-Path $respFile) { Get-Content $respFile -Raw } else { '<no response file>' }
+            Write-Log "Migrations: FunctionError=$($meta.FunctionError) body=$body" 'ERROR'
+            throw "Migrations: lambda returned FunctionError"
+        }
+        if (-not (Test-Path $respFile)) { throw "Migrations: response file $respFile missing" }
+        $resp = Get-Content $respFile -Raw | ConvertFrom-Json
+        if ($resp.status -ne 'ok') {
+            throw "Migrations: lambda response status=$($resp.status) body=$(Get-Content $respFile -Raw)"
+        }
+        Write-Log "Migrations: lambda upgrade head OK (head=$($resp.ran))" 'INFO'
+        return
+    }
+
+    # Fallback: local alembic. Requires VPN / bastion / port-forward to the
+    # RDS SG. Keep this for operators who have a direct route.
+    if ([string]::IsNullOrEmpty($ExistingDbSecretArn)) {
+        Write-Log "Migrations: no ExistingDbSecretArn; skipping local migrate" 'WARN'
+        return
+    }
+    Write-Log "Migrations: -MigrateVia local requires VPN / port-forward to the RDS SG" 'WARN'
+    $raw = (Invoke-Aws -Arguments @('secretsmanager','get-secret-value','--secret-id',$ExistingDbSecretArn,'--region',$Region,'--output','text','--query','SecretString')).Stdout
+    $s = $raw | ConvertFrom-Json
+
+    $encodedPw = [uri]::EscapeDataString($s.password)
+    $dbUrl = "postgresql+psycopg://$($s.username):$encodedPw@$($s.host):$($s.port)/$($s.dbname)"
+    Write-Log "Migrations: connecting to $($s.host):$($s.port)/$($s.dbname) as $($s.username)" 'INFO'
+
+    try {
+        $env:PRAJ_DB_URL = $dbUrl
+        & ./.venv/Scripts/python.exe -m alembic upgrade head
+        if ($LASTEXITCODE -ne 0) { throw "alembic upgrade head failed" }
+        Write-Log "Migrations: alembic upgrade head OK" 'INFO'
+    } finally {
+        if (Test-Path Env:PRAJ_DB_URL) { Remove-Item Env:PRAJ_DB_URL }
+        # Scrub local copies.
+        $dbUrl = $null
+        $encodedPw = $null
+        $raw = $null
+        $s = $null
+    }
+}
+
+# -------------------------------------------------------------------
+# Phase 7 -- Smoke test
+# -------------------------------------------------------------------
+# SMOKE READ-ONLY INVARIANT.
+#   The smoke phase is explicitly read-only: it exists to prove
+#   (a) API Gateway responds, (b) Lambda cold-start succeeds, and
+#   (c) the health probe body shape matches the contract. It is NOT a
+#   functional test. Any verb other than GET and any path outside the
+#   two below is REJECTED by Invoke-SmokeGet. The allowlist prevents a
+#   future contributor from accidentally POST /documents or DELETE
+#   /review/... from the smoke path.
+#
+#   Allowed:  GET /health, GET /openapi.json.
+#   Denied:   any /admin/*, POST /documents, any /review/*, any non-GET.
+#
+# /health is a public route; every other route requires the Cognito JWT
+# authorizer. Operator can override by passing -SkipTests to skip the
+# optional integration suite.
+
+$script:SmokeAllowlist = @(
+    @{ Method = 'GET'; Path = '/health' },
+    @{ Method = 'GET'; Path = '/openapi.json' }
+)
+
+function Invoke-SmokeGet {
+    # invariant: allowlist is authoritative. Anything not on $script:SmokeAllowlist
+    # is rejected -- downstream regex second-guessing is unnecessary.
+    param(
+        [Parameter(Mandatory)] [string] $BaseUrl,
+        [Parameter(Mandatory)] [string] $Path
+    )
+    $allowed = $false
+    foreach ($entry in $script:SmokeAllowlist) {
+        if ($entry.Method -eq 'GET' -and $entry.Path -eq $Path) { $allowed = $true; break }
+    }
+    if (-not $allowed) {
+        throw "Smoke allowlist violation: GET $Path is not permitted"
+    }
+    $url = "$BaseUrl$Path"
+    Write-Log "Smoke: GET $url" 'INFO'
+    $start = Get-Date
+    try {
+        $r = Invoke-WebRequest -Uri $url -UseBasicParsing -TimeoutSec 30
+    } catch {
+        # Re-raise with the response status when available so caller can decide
+        # whether a 401 is acceptable for this path.
+        $resp = $_.Exception.Response
+        if ($resp) {
+            $code = $resp.StatusCode.Value__
+            $latency = [int]((Get-Date) - $start).TotalMilliseconds
+            return [pscustomobject]@{ StatusCode = $code; Content = ''; LatencyMs = $latency; IsError = $true }
+        }
+        throw
+    }
+    $latency = [int]((Get-Date) - $start).TotalMilliseconds
+    return [pscustomobject]@{ StatusCode = $r.StatusCode; Content = $r.Content; LatencyMs = $latency; IsError = $false }
+}
+
+function Invoke-Smoke {
+    if (-not (Test-Path $script:OutputsFile)) {
+        throw "Smoke: $($script:OutputsFile) not found -- run -Action apply first."
+    }
+    $outputs = Get-Content $script:OutputsFile -Raw | ConvertFrom-Json
+    $apiEndpoint = ($outputs | Where-Object { $_.OutputKey -eq 'ApiEndpoint' }).OutputValue
+    if ([string]::IsNullOrEmpty($apiEndpoint)) { throw "Smoke: ApiEndpoint missing from outputs" }
+    Write-Log "Smoke: ApiEndpoint = $apiEndpoint" 'INFO'
+
+    # Step 1: /health must return 200 + {"status":"ok"} (public route).
+    $h = Invoke-SmokeGet -BaseUrl $apiEndpoint -Path '/health'
+    if ($h.IsError -or $h.StatusCode -ne 200) {
+        throw "Smoke: /health returned $($h.StatusCode), expected 200"
+    }
+    if ($h.Content -notmatch '"status"\s*:\s*"ok"') {
+        throw ("Smoke: /health body did not contain status:ok -- got: " + $h.Content)
+    }
+    Write-Log "Smoke: /health 200 + status:ok ($($h.LatencyMs)ms)" 'INFO'
+
+    # Step 2: /openapi.json served by FastAPI. In prod this route is
+    # disabled at the app layer (create_app() passes openapi_url=None when
+    # settings.is_prod), so the probe is skipped there. Dev + staging
+    # still hit it: 401 is the correct signal that the JWT authorizer is
+    # wired; 200 means authorizer-not-enforcing (warn).
+    if ($Env -eq 'prod') {
+        Write-Log "Smoke: /openapi.json probe skipped in prod (openapi disabled at app layer)" 'INFO'
+        Write-Host ""
+        Write-Host ("Smoke summary: /health={0} ({1}ms)  /openapi.json=skipped(prod)" -f $h.StatusCode, $h.LatencyMs)
+    } else {
+        $o = Invoke-SmokeGet -BaseUrl $apiEndpoint -Path '/openapi.json'
+        if ($o.IsError) {
+            if ($o.StatusCode -eq 401) {
+                Write-Log "Smoke: /openapi.json 401 as expected -- JWT authorizer is wired ($($o.LatencyMs)ms)" 'INFO'
+            } else {
+                throw "Smoke: /openapi.json unexpected status: $($o.StatusCode)"
+            }
+        } elseif ($o.StatusCode -eq 200) {
+            Write-Log "Smoke: /openapi.json 200 (public -- JWT not enforced) ($($o.LatencyMs)ms)" 'WARN'
+        } else {
+            throw "Smoke: /openapi.json returned $($o.StatusCode), expected 200 or 401"
+        }
+        Write-Host ""
+        Write-Host ("Smoke summary: /health={0} ({1}ms)  /openapi.json={2} ({3}ms)" -f $h.StatusCode, $h.LatencyMs, $o.StatusCode, $o.LatencyMs)
+    }
+
+    if (($Env -ne 'prod') -and (-not $SkipTests)) {
+        $testsPath = 'tests/integration/test_api.py'
+        if (Test-Path $testsPath) {
+            Write-Log "Smoke: running integration tests" 'INFO'
+            & ./.venv/Scripts/pytest.exe $testsPath -v
+            if ($LASTEXITCODE -ne 0) { throw "Smoke: pytest integration failures" }
+        }
+    }
+
+    # H — optional end-to-end SFN smoke. Off by default; opt in with -RunSfnSmoke.
+    # Starts a real execution from scripts/deploy/smoke-fixture.json and polls
+    # for SUCCEEDED with a 10-minute deadline. Only non-prod.
+    if ($RunSfnSmoke -and $Env -ne 'prod') {
+        $smArn = ($outputs | Where-Object { $_.OutputKey -eq 'DocumentPipelineArn' }).OutputValue
+        if ([string]::IsNullOrEmpty($smArn)) { throw "Smoke(SFN): DocumentPipelineArn missing from outputs" }
+        $fixture = 'scripts/deploy/smoke-fixture.json'
+        if (-not (Test-Path $fixture)) { throw "Smoke(SFN): $fixture not found" }
+        Write-Log "Smoke(SFN): starting execution on $smArn" 'INFO'
+        $start = Invoke-Aws -Arguments @('stepfunctions','start-execution','--state-machine-arn',$smArn,'--input',"file://$fixture",'--region',$Region,'--output','json')
+        $startJson = $start.Stdout | ConvertFrom-Json
+        $execArn = $startJson.executionArn
+        Write-Log "Smoke(SFN): executionArn = $execArn" 'INFO'
+        $deadline = (Get-Date).AddMinutes(10)
+        $status = 'RUNNING'
+        while ((Get-Date) -lt $deadline -and $status -eq 'RUNNING') {
+            Start-Sleep -Seconds 15
+            $d = Invoke-Aws -Arguments @('stepfunctions','describe-execution','--execution-arn',$execArn,'--region',$Region,'--output','json')
+            $status = ($d.Stdout | ConvertFrom-Json).status
+            Write-Log "Smoke(SFN): status=$status" 'INFO'
+        }
+        if ($status -ne 'SUCCEEDED') { throw "Smoke(SFN): execution ended with status=$status (not SUCCEEDED)" }
+        Write-Log "Smoke(SFN): SUCCEEDED" 'INFO'
+    }
+
+    # DeployH-3 -- sweeper smoke is a separate opt-in. Gated so the
+    # SFN smoke stays read-only by default; operator must pass
+    # -RunSweeperSmoke explicitly to exercise it.
+    if ($RunSweeperSmoke -and $Env -ne 'prod') {
+        $sweeperFn = "praj-$Env-orphan-sweeper"
+        $sweeperOut = Join-Path $env:TEMP "praj-sweeper-smoke.json"
+        Write-Log "Smoke(Sweeper): invoking $sweeperFn with dry_run" 'INFO'
+        # Dry-run payload: the sweeper handler accepts {"on_demand": true}
+        # to run off-schedule; dry_run tells the operator this is a probe
+        # not a real orphan replay. Sweep is still bounded by the sweeper's
+        # own batch limit; no live SFN send_task_success is suppressed.
+        $sw = Invoke-Aws -Arguments @(
+            'lambda','invoke',
+            '--function-name',$sweeperFn,
+            '--payload','{"on_demand": true, "dry_run": true}',
+            '--cli-binary-format','raw-in-base64-out',
+            '--region',$Region,
+            $sweeperOut
+        ) -AllowNonZero
+        if ($sw.ExitCode -ne 0) {
+            Write-Log "Smoke(Sweeper): invoke failed (non-fatal for SFN smoke)" 'WARN'
+        } else {
+            $body = Get-Content $sweeperOut -Raw
+            Write-Log "Smoke(Sweeper): response = $body" 'INFO'
+            Remove-Item $sweeperOut -ErrorAction SilentlyContinue
+        }
+    }
+
+    # DeployH-1 -- -RunPostgresMigration is only honoured during
+    # -Action apply (via Invoke-Migrations). Smoke is read-only; silently
+    # skipping here instead of removing the flag entirely keeps the help
+    # text + param block consistent with the apply path.
+    if ($false -and $RunPostgresMigration -and $Env -ne 'prod') {
+        $fnName = ($outputs | Where-Object { $_.OutputKey -eq 'FunctionName' }).OutputValue
+        $migrateSecret = ($outputs | Where-Object { $_.OutputKey -eq 'MigrateTokenSecretArn' }).OutputValue
+        if ([string]::IsNullOrEmpty($fnName)) { throw "Migrate: FunctionName output missing" }
+        if ([string]::IsNullOrEmpty($migrateSecret)) { throw "Migrate: MigrateTokenSecretArn output missing" }
+
+        $sec = Invoke-Aws -Arguments @('secretsmanager','get-secret-value','--secret-id',$migrateSecret,'--region',$Region,'--output','json')
+        $token = ((($sec.Stdout | ConvertFrom-Json).SecretString) | ConvertFrom-Json).migrate_token
+        if ([string]::IsNullOrEmpty($token)) { throw "Migrate: token not found in secret" }
+
+        # Build the payload file so the token never shows up in process
+        # argv or in the log line. Cleaned up in the finally.
+        $tmp = New-TemporaryFile
+        $out = New-TemporaryFile
+        try {
+            $payloadJson = @{ action = 'migrate'; auth_token = $token } | ConvertTo-Json -Compress
+            Set-Content -Path $tmp.FullName -Value $payloadJson -NoNewline -Encoding utf8
+            Write-Log "Migrate: invoking $fnName (alembic upgrade head)" 'INFO'
+            $r = Invoke-Aws -Arguments @(
+                'lambda','invoke',
+                '--function-name',$fnName,
+                '--payload',"fileb://$($tmp.FullName)",
+                '--region',$Region,
+                $out.FullName
+            )
+            $body = Get-Content $out.FullName -Raw
+            Write-Log "Migrate: response = $body" 'INFO'
+        } finally {
+            Remove-Item $tmp.FullName -ErrorAction SilentlyContinue
+            Remove-Item $out.FullName -ErrorAction SilentlyContinue
+        }
+    }
+}
+
+# -------------------------------------------------------------------
+# Phase 8 -- Rollback (advisory)
+# -------------------------------------------------------------------
+function Invoke-Rollback {
+    $ev = Invoke-Aws -Arguments @('cloudformation','describe-stack-events','--stack-name',$StackName,'--max-items','50','--region',$Region,'--output','json')
+    $events = ($ev.Stdout | ConvertFrom-Json).StackEvents
+    Write-Host ""
+    Write-Host "---- Last 10 stack events ----"
+    foreach ($e in ($events | Select-Object -First 10)) {
+        Write-Host (" {0,-24} {1,-30} {2}" -f $e.Timestamp, $e.ResourceStatus, $e.ResourceStatusReason)
+    }
+
+    $desc = Invoke-Aws -Arguments @('cloudformation','describe-stacks','--stack-name',$StackName,'--region',$Region,'--output','json')
+    $status = (($desc.Stdout | ConvertFrom-Json).Stacks[0]).StackStatus
+    Write-Host ""
+    Write-Log "Rollback: current stack status = $status" 'INFO'
+
+    switch -Regex ($status) {
+        '^UPDATE_ROLLBACK_FAILED$' {
+            Write-Host "Running continue-update-rollback..."
+            [void](Invoke-Aws -Arguments @('cloudformation','continue-update-rollback','--stack-name',$StackName,'--region',$Region))
+            break
+        }
+        '^ROLLBACK_COMPLETE$' {
+            Write-Host "Stack is in ROLLBACK_COMPLETE -- the only path forward is to delete + recreate."
+            Write-Host "Manual steps:"
+            Write-Host "  1. aws cloudformation delete-stack --stack-name $StackName --region $Region"
+            Write-Host "  2. aws cloudformation wait stack-delete-complete --stack-name $StackName --region $Region"
+            Write-Host "  3. Re-run deploy.ps1 -Action plan then -Action apply -ConfirmApply"
+            break
+        }
+        default {
+            Write-Host "No automated rollback applies for status '$status'."
+            Write-Host ""
+            Write-Host "For code-only rollback, flip the `live` alias back to the previous version."
+            Write-Host ""
+            # Best effort: pull the current function name from last outputs
+            # file so the operator doesn't have to retype it.
+            $fnName = '<FunctionName-from-outputs>'
+            if (Test-Path $script:OutputsFile) {
+                $outputs = Get-Content $script:OutputsFile -Raw | ConvertFrom-Json
+                $fn = ($outputs | Where-Object { $_.OutputKey -eq 'FunctionName' }).OutputValue
+                if (-not [string]::IsNullOrEmpty($fn)) { $fnName = $fn }
+            }
+            Write-Host "List versions (most recent first):"
+            Write-Host "  aws lambda list-versions-by-function --function-name $fnName --region $Region --query 'reverse(sort_by(Versions,&Version))[].{Version:Version,ImageUri:Code.ImageUri,Modified:LastModified}' --output table"
+            Write-Host ""
+            Write-Host "Roll the alias back (pick the version PRIOR to the bad one):"
+            Write-Host ("  aws lambda update-alias --function-name $fnName --name live --function-version " + '<prev-version>' + " --region $Region")
+            Write-Host ""
+            Write-Host "Confirm the flip:"
+            Write-Host "  aws lambda get-alias --function-name $fnName --name live --region $Region --query '{Name:Name,Version:FunctionVersion}' --output table"
+            Write-Host ""
+            Write-Host "For infra rollback see: https://docs.aws.amazon.com/AWSCloudFormation/latest/UserGuide/stack-rollback.html"
+        }
+    }
+}
+
+# -------------------------------------------------------------------
+# Phase 9 -- destroy-logical-db (prints only, never executes)
+# -------------------------------------------------------------------
+function Invoke-DestroyLogicalDb {
+    if ($Env -eq 'prod') {
+        throw "destroy-logical-db: refusing to run against Env=prod."
+    }
+    if (-not $Force) {
+        throw "destroy-logical-db: -Force is required to even PRINT the teardown SQL."
+    }
+    # B5: endpoint-based refusal. The script never runs psql, but the printed
+    # SQL is copy-paste-ready; we refuse to emit it unless the operator has
+    # both (a) proved their endpoint doesn't look prod AND (b) asserted
+    # positively that it is non-prod via -IAmSureThisIsNotProd.
+    if ([string]::IsNullOrEmpty($ExistingDbClusterEndpoint)) {
+        throw "destroy-logical-db: -ExistingDbClusterEndpoint required (checked against prod regex + allowlist)."
+    }
+    if ($ExistingDbClusterEndpoint -match '(?i)(^prod|prod|production)') {
+        throw "destroy-logical-db: ExistingDbClusterEndpoint '$ExistingDbClusterEndpoint' matches prod/production -- refusing."
+    }
+    if ($ExistingDbClusterEndpoint -notmatch '(?i)(staging|dev|test)') {
+        throw "destroy-logical-db: ExistingDbClusterEndpoint '$ExistingDbClusterEndpoint' does not contain staging|dev|test -- refusing. Rename the cluster or use a non-prod one."
+    }
+    if (-not $IAmSureThisIsNotProd) {
+        throw "destroy-logical-db: pass -IAmSureThisIsNotProd to confirm. This is NOT just a comment -- it is an actual required switch."
+    }
+    $sqlPath = 'scripts/db/teardown-staging.sql'
+    if (-not (Test-Path $sqlPath)) {
+        throw "destroy-logical-db: $sqlPath missing from repo."
+    }
+    Write-Host ""
+    Write-Host "---- Staging DB teardown SQL (NOT EXECUTED) ----"
+    Write-Host "This script WILL NOT run psql. Copy the SQL below and run it"
+    Write-Host "manually against the cluster writer as the master user:"
+    Write-Host ""
+    Write-Host "    psql `"host=<endpoint> port=5432 dbname=postgres user=<master>`" \"
+    Write-Host "         -v `"ON_ERROR_STOP=1`" \"
+    Write-Host "         -v target_endpoint='<endpoint>' \"
+    Write-Host "         -v target_db='$ExistingDbName' \"
+    Write-Host "         -f $sqlPath"
+    Write-Host ""
+    Write-Host "SQL contents:"
+    Get-Content $sqlPath | ForEach-Object { Write-Host "    $_" }
+    Write-Host ""
+    Write-Host "------------------------------------------------"
+    Write-Log "destroy-logical-db: printed SQL only, no execution" 'INFO'
+}
+
+# -------------------------------------------------------------------
+# Main dispatch
+# -------------------------------------------------------------------
+Initialize-Log
+Write-Log "Action=$Action Env=$Env StackName=$StackName Region=$Region BringYourOwnDb=$BringYourOwnDb" 'INFO'
+
+try {
+    Resolve-Parameters
+    # Preflight is required for every action except destroy-logical-db
+    # (which is a pure SQL print and does not touch AWS).
+    if ($Action -ne 'destroy-logical-db') {
+        Invoke-Preflight
+    }
+
+    switch ($Action) {
+        'plan' {
+            Invoke-Package -Mode 'plan'
+            Invoke-Plan
+        }
+        'apply' {
+            Invoke-Package -Mode 'apply'
+            Invoke-Apply
+            Invoke-Migrations
+        }
+        'smoke' {
+            # DeployH-2 -- smoke is read-only. Migrations must land via
+            # -Action apply (which already calls Invoke-Migrations); running
+            # them here would violate the SMOKE READ-ONLY INVARIANT at
+            # line 794 and silently alembic-upgrade the DB behind the
+            # operator's back.
+            Invoke-Smoke
+        }
+        'rollback' {
+            Invoke-Rollback
+        }
+        'destroy-logical-db' {
+            Invoke-DestroyLogicalDb
+        }
+    }
+
+    Write-Log "deploy.ps1: completed action '$Action' successfully" 'INFO'
+    exit 0
+}
+catch {
+    Write-Log "deploy.ps1 FAILED: $_" 'ERROR'
+    exit 1
+}

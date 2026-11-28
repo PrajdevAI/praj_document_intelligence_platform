@@ -1,0 +1,130 @@
+{
+  "Version": "2012-10-17",
+  "_comment": "Least-privilege policy for the application Lambda (FastAPI + SFN stage dispatcher). Mirrors the inline Policies block under LambdaExecutionRole in infra/cloudformation/main.yaml for parity so an operator can audit the two side-by-side. Template placeholders {Env}, {AccountId}, {Region} are substituted at deploy time; states:SendTaskSuccess|Failure is included because the reviewer-resolve endpoint and the enqueue_review stage both drive SFN callbacks on this role.",
+  "Statement": [
+    {
+      "Sid": "SecretsManagerReadScopedSecrets",
+      "Effect": "Allow",
+      "Action": "secretsmanager:GetSecretValue",
+      "Resource": [
+        "arn:aws:secretsmanager:{Region}:{AccountId}:secret:praj-{Env}-db-*",
+        "arn:aws:secretsmanager:{Region}:{AccountId}:secret:praj-{Env}-jwt-secret-*",
+        "arn:aws:secretsmanager:{Region}:{AccountId}:secret:praj-{Env}-migrate-token-*"
+      ]
+    },
+    {
+      "Sid": "S3ListBucketPrefixScoped",
+      "Effect": "Allow",
+      "Action": "s3:ListBucket",
+      "Resource": [
+        "arn:aws:s3:::praj-{Env}-{AccountId}-ingest",
+        "arn:aws:s3:::praj-{Env}-{AccountId}-evidence"
+      ],
+      "Condition": {
+        "StringLike": {
+          "s3:prefix": ["raw/*", "evidence/*", "checkpoints/*"]
+        }
+      }
+    },
+    {
+      "Sid": "S3ReadTenantTagged",
+      "Effect": "Allow",
+      "Action": [
+        "s3:GetObject",
+        "s3:GetObjectTagging"
+      ],
+      "Resource": [
+        "arn:aws:s3:::praj-{Env}-{AccountId}-ingest/*",
+        "arn:aws:s3:::praj-{Env}-{AccountId}-evidence/*"
+      ]
+    },
+    {
+      "Sid": "S3WriteRequireTenantTag",
+      "Effect": "Allow",
+      "Action": [
+        "s3:PutObject",
+        "s3:PutObjectTagging"
+      ],
+      "Resource": [
+        "arn:aws:s3:::praj-{Env}-{AccountId}-ingest/*",
+        "arn:aws:s3:::praj-{Env}-{AccountId}-evidence/*"
+      ],
+      "Condition": {
+        "StringEquals": {
+          "s3:RequestObjectTag/prajai:tenant": "${aws:PrincipalTag/tenant_id}"
+        }
+      }
+    },
+    {
+      "Sid": "BedrockInvokeTenantScoped",
+      "Effect": "Allow",
+      "Action": "bedrock:InvokeModel",
+      "Resource": "arn:aws:bedrock:{Region}:{AccountId}:inference-profile/*",
+      "Condition": {
+        "StringEquals": {
+          "aws:ResourceTag/prajai:tenant": "${aws:PrincipalTag/tenant_id}"
+        }
+      }
+    },
+    {
+      "Sid": "KmsSignEvidencePack",
+      "Effect": "Allow",
+      "Action": [
+        "kms:Sign",
+        "kms:GetPublicKey"
+      ],
+      "Resource": "arn:aws:kms:{Region}:{AccountId}:key/*",
+      "Condition": {
+        "StringEquals": {
+          "aws:ResourceTag/prajai:purpose": "evidence-sign"
+        }
+      }
+    },
+    {
+      "Sid": "KmsDataKey",
+      "Effect": "Allow",
+      "Action": [
+        "kms:Decrypt",
+        "kms:GenerateDataKey"
+      ],
+      "Resource": "arn:aws:kms:{Region}:{AccountId}:key/*"
+    },
+    {
+      "Sid": "ComprehendDetectPii",
+      "Effect": "Allow",
+      "Action": "comprehend:DetectPiiEntities",
+      "Resource": "*"
+    },
+    {
+      "Sid": "CloudWatchMetricsNamespaceScoped",
+      "Effect": "Allow",
+      "Action": "cloudwatch:PutMetricData",
+      "Resource": "*",
+      "Condition": {
+        "StringEquals": {
+          "cloudwatch:namespace": "Praj/Pipeline"
+        }
+      }
+    },
+    {
+      "Sid": "CloudWatchLogs",
+      "Effect": "Allow",
+      "Action": [
+        "logs:CreateLogStream",
+        "logs:PutLogEvents"
+      ],
+      "Resource": "arn:aws:logs:{Region}:{AccountId}:log-group:/aws/lambda/praj-{Env}-app:*"
+    },
+    {
+      "Sid": "StepFunctionsStartAndCallback",
+      "_comment": "H — StartExecution is the FastAPI upload path; SendTaskSuccess/Failure is the reviewer-resolve endpoint and the enqueue_review stage. Scoped to the one pipeline SM ARN.",
+      "Effect": "Allow",
+      "Action": [
+        "states:StartExecution",
+        "states:SendTaskSuccess",
+        "states:SendTaskFailure"
+      ],
+      "Resource": "arn:aws:states:{Region}:{AccountId}:stateMachine:praj-{Env}-document-pipeline"
+    }
+  ]
+}
