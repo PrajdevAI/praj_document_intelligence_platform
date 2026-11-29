@@ -24,9 +24,6 @@ Also asserts PII masking fires at the parse checkpoint for a kind on
 """
 from __future__ import annotations
 
-import json
-from unittest.mock import MagicMock
-
 import pytest
 
 from praj.data.models import Document
@@ -39,7 +36,6 @@ from praj.workflow import stages  # noqa: F401 — register handlers
 from praj.workflow.stage_dispatcher import dispatch, register_stage
 from praj.workflow.stages._checkpoint import InMemoryCheckpointStore, checkpoint_uri
 
-
 pytestmark = pytest.mark.integration
 
 
@@ -51,8 +47,15 @@ def _reregister_stages():
     """Stage modules self-register on first import. Re-run so prior tests
     that monkeypatched the registry do not leave gaps."""
     from praj.workflow.stages import (
-        arrival, classify, enqueue_review, export_evidence, extract,
-        parse, persist, recover, verify,
+        arrival,
+        classify,
+        enqueue_review,
+        export_evidence,
+        extract,
+        parse,
+        persist,
+        recover,
+        verify,
     )
     register_stage("arrival", arrival._handler)
     register_stage("parse", parse._handler)
@@ -156,7 +159,7 @@ def test_sync_happy_path_end_to_end(session):
     assert doc.status == "done"
 
     # No cross-tenant checkpoint writes.
-    for uri, tags in store.tags.items():
+    for tags in store.tags.values():
         assert tags["prajai:tenant"] == "t1"
 
     # Ledger round-tripped a cost row.

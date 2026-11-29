@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Sequence
 
 from praj.engines.extraction import Pointer, StubExtractor
 from praj.engines.parsing import Block

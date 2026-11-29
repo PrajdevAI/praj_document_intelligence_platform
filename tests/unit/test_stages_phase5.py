@@ -11,7 +11,7 @@ Covers:
 """
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
 import pytest
 
@@ -31,7 +31,14 @@ from praj.workflow.stages._checkpoint import (
 @pytest.fixture(autouse=True)
 def _reregister_stages():
     from praj.workflow.stages import (
-        arrival, classify, export_evidence, extract, parse, persist, recover, verify,
+        arrival,
+        classify,
+        export_evidence,
+        extract,
+        parse,
+        persist,
+        recover,
+        verify,
     )
     register_stage("arrival", arrival._handler)
     register_stage("parse", parse._handler)
@@ -72,11 +79,11 @@ def _single_field_schema():
 
 
 def _seed_doc(session, **over) -> Document:
-    base = dict(
-        id="d-1", tenant_id="t1", file_hash="h", source_uri="s",
-        mime_type="application/pdf", schema_version=1, kind="invoice",
-        status="received",
-    )
+    base = {
+        "id": "d-1", "tenant_id": "t1", "file_hash": "h", "source_uri": "s",
+        "mime_type": "application/pdf", "schema_version": 1, "kind": "invoice",
+        "status": "received",
+    }
     base.update(over)
     doc = Document(**base)
     return DocumentRepo(session).add(doc)
@@ -225,7 +232,7 @@ def test_export_evidence_blocked_by_pending_review(session):
     ReviewTaskRepo(session).add(ReviewTask(
         id="rt-1", document_id="d-1", tenant_id="t1", field_name="invoice_number",
         tier="strict", candidate_value="x", callback_token="t",
-        callback_expires_at=datetime.now(timezone.utc) + timedelta(hours=1),
+        callback_expires_at=datetime.now(UTC) + timedelta(hours=1),
         status="pending",
     ))
     store = InMemoryCheckpointStore()

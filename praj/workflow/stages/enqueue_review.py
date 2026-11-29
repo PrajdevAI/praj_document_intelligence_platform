@@ -13,13 +13,13 @@ a single aggregate row is written against field_name="__pipeline__".
 from __future__ import annotations
 
 import uuid
-from datetime import datetime, timedelta, timezone
-from typing import Any, Mapping
+from collections.abc import Mapping
+from datetime import UTC, datetime, timedelta
+from typing import Any
 
 from ...data.models import ReviewTask
 from ...data.repositories import DocumentRepo, ReviewTaskRepo
 from ..stage_dispatcher import register_stage
-
 
 _STAGE = "enqueue_review"
 
@@ -46,7 +46,7 @@ def _handler(payload: dict[str, Any], deps: Mapping[str, Any]) -> dict[str, Any]
         _, field_name = detail.split(":", 1)
         field_name = field_name.strip() or "__pipeline__"
 
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     ReviewTaskRepo(session).add(
         ReviewTask(
             id=uuid.uuid4().hex,

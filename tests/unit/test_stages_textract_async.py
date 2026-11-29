@@ -13,10 +13,10 @@ import json
 import pytest
 
 from praj.workflow import stages  # noqa: F401 — registers handlers
+from praj.workflow import textract_completion_handler as tch
 from praj.workflow.stage_dispatcher import dispatch, register_stage
 from praj.workflow.stages import parse as parse_stage
 from praj.workflow.stages._checkpoint import InMemoryCheckpointStore, checkpoint_uri
-from praj.workflow import textract_completion_handler as tch
 
 
 class _StubTextract:

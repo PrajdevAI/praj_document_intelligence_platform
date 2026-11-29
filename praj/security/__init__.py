@@ -7,9 +7,8 @@ Comprehend via the ``detect`` adapter interface without changing callers.
 from __future__ import annotations
 
 import re
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
-from typing import Callable, Iterable, Sequence
-
 
 # Order matters: more specific patterns first so a credit-card doesn't
 # get swallowed by the generic account-number rule.

@@ -4,7 +4,7 @@ from __future__ import annotations
 import os
 import pathlib
 import tempfile
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
 from alembic import command
 from alembic.config import Config
@@ -60,12 +60,12 @@ def test_cost_different_attempt_is_new_row(session):
 
 
 def _mk_task(**over) -> ReviewTask:
-    base = dict(
-        id="rt-1", document_id="d-1", tenant_id="t1", field_name="total",
-        tier="strict", candidate_value="100.00", evidence_crop_uri=None,
-        callback_token="tok-a", callback_expires_at=datetime.now(timezone.utc)
-        + timedelta(hours=48), status="pending",
-    )
+    base = {
+        "id": "rt-1", "document_id": "d-1", "tenant_id": "t1", "field_name": "total",
+        "tier": "strict", "candidate_value": "100.00", "evidence_crop_uri": None,
+        "callback_token": "tok-a", "callback_expires_at": datetime.now(UTC)
+        + timedelta(hours=48), "status": "pending",
+    }
     base.update(over)
     return ReviewTask(**base)
 

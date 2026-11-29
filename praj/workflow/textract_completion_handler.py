@@ -28,7 +28,7 @@ import logging
 import os
 from typing import Any
 
-from ..data.tenancy import set_current_tenant, reset_current_tenant
+from ..data.tenancy import reset_current_tenant, set_current_tenant
 from .stages import _checkpoint
 
 _LOG = logging.getLogger(__name__)

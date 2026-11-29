@@ -32,12 +32,12 @@ Deps consumed:
 """
 from __future__ import annotations
 
-from datetime import datetime, timezone
-from typing import Any, Mapping
+from collections.abc import Mapping
+from datetime import UTC, datetime
+from typing import Any
 
 from ..stage_dispatcher import register_stage
 from . import _checkpoint
-
 
 _STAGE = "parse"
 
@@ -134,7 +134,7 @@ def _handler(payload: dict[str, Any], deps: Mapping[str, Any]) -> dict[str, Any]
     # message) is carried forward so document text cannot leak via Cause.
     try:
         resp = textract.start_document_analysis(**kwargs) or {}
-    except Exception as exc:  # noqa: BLE001 — want any botocore ClientError
+    except Exception as exc:
         from ...errors import ParseFailed
         code = "textract_failed"
         aws_code = None
@@ -158,7 +158,7 @@ def _handler(payload: dict[str, Any], deps: Mapping[str, Any]) -> dict[str, Any]
                 "tenant_id": tenant_id,
                 "document_id": document_id,
                 "kind": payload.get("kind"),
-                "started_at": datetime.now(timezone.utc).isoformat(),
+                "started_at": datetime.now(UTC).isoformat(),
             },
         )
 

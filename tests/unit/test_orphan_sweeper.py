@@ -15,13 +15,10 @@ Covers:
 from __future__ import annotations
 
 import json
-from datetime import datetime, timedelta, timezone
-
-import pytest
+from datetime import UTC, datetime, timedelta
 
 from praj.data.models import Document, ReviewTask
 from praj.data.repositories import DocumentRepo
-from praj.data.tenancy import set_current_tenant
 from praj.workflow.orphan_sweeper import _is_terminal, _sweep_once
 
 
@@ -46,7 +43,7 @@ def _seed_task(session, *, task_id: str, retries: int = 1,
         tier="relaxed",
         candidate_value="INV-1",
         callback_token="A" * 80,
-        callback_expires_at=datetime.now(timezone.utc) + expires_in,
+        callback_expires_at=datetime.now(UTC) + expires_in,
         status=status,
         callback_retries=retries,
         sweep_attempts=sweep_attempts,
@@ -271,9 +268,10 @@ def test_handler_iterates_per_tenant(monkeypatch):
     Stubbed at the module seams: the real DB wiring is covered by the
     other sweeper tests; this test asserts the orchestration shape.
     """
-    from praj.workflow import orphan_sweeper as os_mod
-    from praj.data import tenancy
     from contextlib import contextmanager
+
+    from praj.data import tenancy
+    from praj.workflow import orphan_sweeper as os_mod
 
     monkeypatch.setattr(os_mod, "_enumerate_tenants", lambda: ["t1", "t2", "t3"])
 
@@ -355,7 +353,6 @@ def test_enumerate_tenants_uses_privileged_session(monkeypatch):
     """FP-C4d — _enumerate_tenants opens session_scope_privileged (not
     session_scope) so the privileged RLS sentinel is set."""
     from praj.workflow import orphan_sweeper as os_mod
-    from praj.data import db as db_mod
 
     seen: list[str] = []
 

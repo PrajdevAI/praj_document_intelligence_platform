@@ -12,13 +12,13 @@ replaces the payload's — downstream stages read the deduped row.
 """
 from __future__ import annotations
 
-from typing import Any, Mapping
+from collections.abc import Mapping
+from typing import Any
 
 from ...data.models import Document
 from ...data.repositories import DocumentRepo
 from ..stage_dispatcher import register_stage
 from . import _checkpoint
-
 
 _STAGE = "arrival"
 

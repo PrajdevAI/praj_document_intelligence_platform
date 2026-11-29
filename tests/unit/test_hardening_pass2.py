@@ -14,7 +14,7 @@ Covers:
 from __future__ import annotations
 
 import json
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
 import pytest
 
@@ -34,7 +34,6 @@ from praj.data.repositories import (
     RawLayerRepo,
 )
 from praj.data.tenancy import set_current_tenant
-from praj.observability import CostLedger
 from praj.observability.ledger_store import InMemoryLedgerStore, S3LedgerStore
 from praj.workflow.stage_dispatcher import (
     _reset_registry_for_tests,
@@ -42,7 +41,6 @@ from praj.workflow.stage_dispatcher import (
     register_stage,
 )
 from praj.workflow.stages._checkpoint import InMemoryCheckpointStore
-
 
 # ---------- X2 — ledger S3 round-trip -----------------------------------
 
@@ -262,7 +260,6 @@ class _FlakySfn:
 
 
 def test_completion_handler_swallows_task_does_not_exist():
-    from praj.data.tenancy import set_current_tenant
     from praj.workflow import textract_completion_handler as tch
     from praj.workflow.stages import _checkpoint
 
@@ -289,7 +286,6 @@ def test_completion_handler_swallows_task_does_not_exist():
 
 
 def test_completion_handler_deletes_parse_pending_on_success():
-    from praj.data.tenancy import set_current_tenant
     from praj.workflow import textract_completion_handler as tch
     from praj.workflow.stages import _checkpoint
     from praj.workflow.stages._checkpoint import checkpoint_uri
@@ -319,7 +315,6 @@ def test_completion_handler_deletes_parse_pending_on_success():
 def test_completion_handler_output_is_slim():
     """H — completion handler must send a <262KB output (checkpoint_uri
     reference, not full blocks)."""
-    from praj.data.tenancy import set_current_tenant
     from praj.workflow import textract_completion_handler as tch
     from praj.workflow.stages import _checkpoint
 
@@ -355,7 +350,7 @@ def test_review_task_has_callback_resiliency_columns(session):
     task = ReviewTask(
         id="rt-rc", document_id="d-rc", tenant_id="t1", field_name="f",
         tier="relaxed", callback_token="tok",
-        callback_expires_at=datetime.now(timezone.utc) + timedelta(hours=1),
+        callback_expires_at=datetime.now(UTC) + timedelta(hours=1),
         status="pending",
     )
     session.add(task)

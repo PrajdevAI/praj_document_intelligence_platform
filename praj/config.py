@@ -8,9 +8,9 @@ from __future__ import annotations
 import json
 import os
 import secrets
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from functools import lru_cache
-from typing import Mapping
 
 
 def _get(name: str, default: str | None = None) -> str | None:
@@ -46,7 +46,7 @@ def _get_json(name: str, default: dict) -> dict:
     except json.JSONDecodeError as exc:
         raise RuntimeError(f"config: {name} must be valid JSON ({exc})") from exc
     if not isinstance(value, dict):
-        raise RuntimeError(f"config: {name} must be a JSON object")
+        raise RuntimeError(f"config: {name} must be a JSON object")  # noqa: TRY004 — config-loader error category is RuntimeError project-wide
     return value
 
 
@@ -107,7 +107,7 @@ def _expected_secrets_arn_prefix(region: str) -> str | None:
     try:
         import boto3  # local import
         account = boto3.client("sts", region_name=region).get_caller_identity()["Account"]
-    except Exception:
+    except Exception:  # noqa: BLE001 — boto3/sts unavailable (local dev, missing creds): skip prefix cache
         return None
     _SECRETS_ARN_PREFIX_CACHE = f"arn:aws:secretsmanager:{region}:{account}:secret:"
     return _SECRETS_ARN_PREFIX_CACHE

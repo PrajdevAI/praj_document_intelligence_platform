@@ -11,7 +11,7 @@ import io
 import json
 import zipfile
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Protocol
 
 
@@ -61,8 +61,7 @@ class HmacSigner:
 
 # KmsSigner lives in ``praj.evidence.kms_signer`` and is re-exported here
 # so callers can keep importing ``from praj.evidence import KmsSigner``.
-from .kms_signer import KmsSigner, verify_with_public_key  # noqa: E402,F401
-
+from .kms_signer import KmsSigner, verify_with_public_key  # noqa: F401
 
 # ---------- Pack builder -------------------------------------------------
 
@@ -86,7 +85,7 @@ def build_pack(data: PackInput, signer: Signer) -> bytes:
         h[0] = sha256(canonical_json(manifest_header))
         h[i] = sha256(h[i-1] || canonical_json(field_i))
     """
-    now = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    now = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
     manifest_header = {
         "tenant_id": data.tenant_id,
         "document_id": data.document_id,

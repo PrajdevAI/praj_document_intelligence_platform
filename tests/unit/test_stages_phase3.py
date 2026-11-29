@@ -5,27 +5,26 @@ store stub; checkpoint URIs round-trip write+read on tmp_path-free RAM.
 """
 from __future__ import annotations
 
-from datetime import datetime, timezone
-
 import pytest
 
 from praj.data.models import Document
 from praj.data.repositories import DocumentRepo
+
+# Importing the package registers every stage handler.
+from praj.workflow import stages  # noqa: F401
+from praj.workflow.stage_dispatcher import dispatch, registered_stages
 from praj.workflow.stages._checkpoint import (
     InMemoryCheckpointStore,
     checkpoint_uri,
 )
-# Importing the package registers every stage handler.
-from praj.workflow import stages  # noqa: F401
-from praj.workflow.stage_dispatcher import dispatch, registered_stages
 
 
 @pytest.fixture(autouse=True)
 def _reregister_stages():
     # test_stage_dispatcher.py's autouse fixture wipes the registry in
     # teardown; re-register our handlers before every test here.
-    from praj.workflow.stages import arrival, classify, parse
     from praj.workflow.stage_dispatcher import register_stage
+    from praj.workflow.stages import arrival, classify, parse
     register_stage("arrival", arrival._handler)
     register_stage("parse", parse._handler)
     register_stage("classify", classify._handler)

@@ -20,9 +20,9 @@ os.environ.setdefault("PRAJ_DB_URL", "sqlite:///:memory:")
 os.environ.setdefault("PRAJ_PER_DOC_SPEND_CAP_CENTS", "50")
 os.environ.setdefault("PRAJ_PII_DEFAULT_ON_KINDS", "invoice,bank_statement,payslip")
 
-from praj.config import get_settings  # noqa: E402
-from praj.data.models import Base, Tenant  # noqa: E402
-from praj.data.tenancy import set_current_tenant  # noqa: E402
+from praj.config import get_settings
+from praj.data.models import Base, Tenant
+from praj.data.tenancy import set_current_tenant
 
 
 @pytest.fixture()

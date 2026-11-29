@@ -34,7 +34,6 @@ from praj.evidence import (
 )
 from praj.evidence.kms_signer import KmsSigner, verify_with_public_key
 
-
 # ---------- helpers ------------------------------------------------------
 
 
@@ -179,7 +178,7 @@ def test_unsupported_algorithm_rejected():
 
 def test_build_pack_with_kms_signer_round_trip(stubbed_kms):
     """End-to-end: build a pack with the KMS signer, verify offline via pubkey."""
-    client, kid, pub, queue_sign, queue_gpk, stub = stubbed_kms
+    client, kid, pub, queue_sign, _queue_gpk, _stub = stubbed_kms
 
     data = PackInput(
         tenant_id="t1",
@@ -233,7 +232,7 @@ def test_cli_verify_kms_pack(stubbed_kms, tmp_path):
 
     from praj.evidence.verifier_cli import app
 
-    client, kid, pub, queue_sign, _gpk, stub = stubbed_kms
+    client, kid, pub, queue_sign, _gpk, _stub = stubbed_kms
 
     data = PackInput(
         tenant_id="t1",

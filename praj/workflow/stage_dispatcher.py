@@ -31,13 +31,13 @@ stages land in Phases 3–5.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, field
-from typing import Any, Callable, Mapping
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+from typing import Any
 
-from ..data.tenancy import apply_rls_session_var, set_current_tenant, reset_current_tenant
+from ..data.tenancy import apply_rls_session_var, reset_current_tenant, set_current_tenant
 from ..errors import PrajError
 from ..observability import CostLedger
-
 
 # Scalars every payload MUST carry. stage_result is optional on the first
 # invocation (arrival) and present on every subsequent transition.

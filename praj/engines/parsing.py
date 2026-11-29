@@ -18,7 +18,6 @@ from typing import Any, Protocol
 
 from ..errors import NotSupportedYet
 
-
 Block = dict  # {id, page, bbox, text, kind}
 
 

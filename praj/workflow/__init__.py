@@ -12,22 +12,21 @@ from __future__ import annotations
 import hashlib
 import uuid
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
-from typing import Sequence
+from datetime import UTC, datetime, timedelta
 
 from ..config import get_settings
-from ..data.models import Document, RawLayer, Extraction, ReviewTask
+from ..data.models import Document, Extraction, RawLayer, ReviewTask
 from ..data.repositories import (
+    CostRepo,
     DocumentRepo,
     ExtractionRepo,
     RawLayerRepo,
     ReviewTaskRepo,
-    CostRepo,
 )
 from ..engines.extraction import Extractor
 from ..engines.parsing import Block, OcrProvider
 from ..engines.recovery import RecoveryContext, run_ladder
-from ..engines.verifier import CheckResult, enforce, verify
+from ..engines.verifier import CheckResult, verify
 from ..errors import SpendCapExceeded
 from ..observability import CostLedger, get_tracer
 from ..schemas import KindSchema, get_registry
@@ -195,7 +194,7 @@ def run_pipeline(
         if outcome.needs_human:
             doc.status = "review"
             rt_repo = ReviewTaskRepo(session)
-            now = datetime.now(timezone.utc)
+            now = datetime.now(UTC)
             for c in outcome.checks:
                 if c.passed:
                     continue

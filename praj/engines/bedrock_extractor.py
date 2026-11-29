@@ -25,8 +25,9 @@ from __future__ import annotations
 import json
 import logging
 import os
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Any, Mapping, Sequence
+from typing import Any
 
 import boto3
 from botocore.config import Config as BotoConfig
@@ -36,7 +37,6 @@ from ..config import Settings, get_settings
 from ..errors import ValidationFailed
 from .extraction import JOIN_RULES, ExtractionResult, Pointer, copy_value
 from .parsing import Block
-
 
 _LOG = logging.getLogger(__name__)
 
@@ -185,7 +185,7 @@ class BedrockExtractor:
                     messages=[{"role": "user", "content": [{"text": prompt}]}],
                     inferenceConfig={"temperature": 0.0, "maxTokens": 2048},
                 )
-            except Exception as exc:  # boto3/botocore surface
+            except Exception as exc:  # noqa: BLE001 — boto3/botocore raise diverse concrete types; retry on all
                 last_error = exc
                 _LOG.warning(
                     "bedrock converse failed",

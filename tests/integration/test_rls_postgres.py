@@ -29,7 +29,6 @@ from sqlalchemy.exc import DatabaseError, ProgrammingError
 
 from praj.data.models import Base
 
-
 pytestmark = pytest.mark.integration
 
 
@@ -57,7 +56,7 @@ def pg_engine():
     try:
         with engine.connect() as c:
             c.execute(text("SELECT 1"))
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 — diverse psycopg/socket errors all map to skip
         pytest.skip(f"cannot connect to PRAJ_PG_TEST_URL: {exc}")
     yield engine
     engine.dispose()
@@ -80,6 +79,7 @@ def migrated(pg_engine):
         env=env,
         capture_output=True,
         text=True,
+        check=False,
     )
     if proc.returncode != 0:
         pytest.fail(
@@ -116,7 +116,7 @@ def _ensure_app_role(engine) -> None:
             c.execute(text(f"GRANT SELECT, INSERT, UPDATE, DELETE ON {tbl} TO praj_app"))
             c.execute(
                 text(
-                    f"GRANT USAGE ON ALL SEQUENCES IN SCHEMA public TO praj_app"
+                    "GRANT USAGE ON ALL SEQUENCES IN SCHEMA public TO praj_app"
                 )
             )
 
@@ -157,17 +157,16 @@ def test_rls_isolates_tenants(migrated):
         assert "d-t2" not in ids, ids
 
     # And an INSERT with the wrong tenant_id must be rejected by WITH CHECK.
-    with engine.connect() as c:
-        with c.begin():
-            c.execute(text("SET LOCAL ROLE praj_app"))
-            c.execute(text("SELECT set_config('praj.tenant_id', 't1', true)"))
-            with pytest.raises(Exception):
-                c.execute(
-                    text(
-                        "INSERT INTO documents (id, tenant_id, file_hash, source_uri, mime_type, schema_version, status) "
-                        "VALUES ('d-crossed', 't2', 'hX', 'upload://x', 'application/pdf', 1, 'done')"
-                    )
+    with engine.connect() as c, c.begin():
+        c.execute(text("SET LOCAL ROLE praj_app"))
+        c.execute(text("SELECT set_config('praj.tenant_id', 't1', true)"))
+        with pytest.raises(Exception):  # noqa: B017 — PG RLS raises diverse concrete psycopg errors
+            c.execute(
+                text(
+                    "INSERT INTO documents (id, tenant_id, file_hash, source_uri, mime_type, schema_version, status) "
+                    "VALUES ('d-crossed', 't2', 'hX', 'upload://x', 'application/pdf', 1, 'done')"
                 )
+            )
 
 
 def test_session_scope_sets_rls_guc(migrated, monkeypatch):

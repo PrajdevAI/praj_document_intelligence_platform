@@ -12,7 +12,7 @@ exception paths.
 """
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from sqlalchemy import create_engine
@@ -45,9 +45,9 @@ from praj.data.tenancy import (
 )
 from praj.errors import TenancyError
 from praj.workflow.stage_dispatcher import (
+    _reset_registry_for_tests,
     dispatch,
     register_stage,
-    _reset_registry_for_tests,
 )
 
 
@@ -160,7 +160,7 @@ def test_review_task_repo_scopes_by_tenant(two_tenant_db):
         id="rt1", document_id="d1", tenant_id="t1",
         field_name="f", tier="relaxed", candidate_value=None,
         evidence_crop_uri=None, callback_token="tok1",
-        callback_expires_at=datetime.now(timezone.utc) + timedelta(hours=1),
+        callback_expires_at=datetime.now(UTC) + timedelta(hours=1),
         status="pending",
     ))
     set_current_tenant("t2")
@@ -168,7 +168,7 @@ def test_review_task_repo_scopes_by_tenant(two_tenant_db):
         id="rt2", document_id="d2", tenant_id="t2",
         field_name="f", tier="relaxed", candidate_value=None,
         evidence_crop_uri=None, callback_token="tok2",
-        callback_expires_at=datetime.now(timezone.utc) + timedelta(hours=1),
+        callback_expires_at=datetime.now(UTC) + timedelta(hours=1),
         status="pending",
     ))
 

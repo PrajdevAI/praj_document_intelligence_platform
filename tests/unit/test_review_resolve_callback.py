@@ -11,7 +11,7 @@ Covers:
 from __future__ import annotations
 
 import uuid
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from fastapi.testclient import TestClient
@@ -19,11 +19,10 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
-from praj.access import create_app, issue_token, is_sfn_token
+from praj.access import create_app, is_sfn_token, issue_token
 from praj.data import db as db_module
 from praj.data.models import Base, Document, ReviewTask, Tenant
 from praj.data.tenancy import set_current_tenant
-
 
 # ---------- is_sfn_token heuristic --------------------------------------
 
@@ -106,7 +105,7 @@ def _seed_doc_and_task(Session, *, tenant_id: str, callback_token: str,
             field_name="invoice_number", tier=tier,
             candidate_value="INV-1", evidence_crop_uri=None,
             callback_token=callback_token,
-            callback_expires_at=datetime.now(timezone.utc) + expires_in,
+            callback_expires_at=datetime.now(UTC) + expires_in,
             status=status,
         ))
         s.commit()

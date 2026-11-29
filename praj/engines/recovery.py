@@ -17,8 +17,8 @@ is already exceeded, the ladder skips straight to human_review.
 """
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass, field
-from typing import Callable, Mapping, Sequence
 
 from ..errors import SpendCapExceeded
 from ..observability import CostLedger
@@ -26,7 +26,6 @@ from ..schemas import KindSchema
 from .extraction import ExtractionResult, Extractor
 from .parsing import Block, OcrProvider
 from .verifier import CheckResult, failed_fields, verify
-
 
 STRATEGY_ORDER = (
     "parser_switch",

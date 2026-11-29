@@ -24,12 +24,10 @@ from __future__ import annotations
 
 import json
 import re
-import textwrap
 import types
 from pathlib import Path
 
 import pytest
-
 
 REPO = Path(__file__).resolve().parents[2]
 MAIN_YAML = (REPO / "infra" / "cloudformation" / "main.yaml").read_text()
@@ -115,7 +113,7 @@ def test_ingest_inline_calls_assume_role_with_tenant_tag(monkeypatch):
         "arn:aws:iam::111:role/praj-dev-sfn-execution",
     )
     try:
-        exec(compile(src, "<ingest-inline>", "exec"), mod_ns)
+        exec(compile(src, "<ingest-inline>", "exec"), mod_ns)  # noqa: S102 — handler lives as CFN inline ZipFile text, not an importable module
         event = {"Records": [{"body": {
             "Records": [{"s3": {
                 "bucket": {"name": "praj-dev-ingest"},
@@ -251,7 +249,7 @@ def test_ingest_inline_rejects_invalid_tenant_id_charset(monkeypatch):
     )
     try:
         mod_ns: dict = {"__name__": "ingest_inline_validator"}
-        exec(compile(src, "<ingest-inline>", "exec"), mod_ns)
+        exec(compile(src, "<ingest-inline>", "exec"), mod_ns)  # noqa: S102 — handler lives as CFN inline ZipFile text, not an importable module
         event = {"Records": [{"body": {
             "Records": [{"s3": {
                 "bucket": {"name": "praj-dev-ingest"},

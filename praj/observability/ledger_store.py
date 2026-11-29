@@ -77,7 +77,7 @@ class S3LedgerStore:
         body = resp["Body"].read()
         data = json.loads(body)
         if not isinstance(data, list):
-            raise ValueError(f"ledger at {uri} is not a list")
+            raise ValueError(f"ledger at {uri} is not a list")  # noqa: TRY004 — load-time corruption, ValueError matches caller handling
         return data
 
     def save(self, uri: str, entries: list[dict]) -> None:

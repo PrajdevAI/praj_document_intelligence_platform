@@ -36,7 +36,7 @@ from __future__ import annotations
 import json
 import logging
 import os
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any
 
 from sqlalchemy import select
@@ -108,7 +108,7 @@ def _build_output(task: ReviewTask) -> dict[str, Any]:
 def _select_orphans(session, *, limit: int = _BATCH_LIMIT) -> list[ReviewTask]:
     """Bounded + ordered — oldest expiring first so SIGKILL mid-loop
     preserves progress on the rows closest to the 48h deadline."""
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     stmt = (
         select(ReviewTask)
         .where(
@@ -192,7 +192,7 @@ def _enumerate_tenants() -> list[str]:
     Runs under the privileged sentinel session. Returns the empty list on
     SQLite dev without any rows — harmless.
     """
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     with session_scope_privileged() as svc:
         tenants = svc.scalars(
             select(ReviewTask.tenant_id)
@@ -258,10 +258,10 @@ def handler(event: dict, context: Any, *, clients: tuple | None = None) -> dict[
 
 
 __all__ = [
-    "handler",
-    "_sweep_once",
-    "_select_orphans",
-    "_is_terminal",
-    "_error_code",
     "_enumerate_tenants",
+    "_error_code",
+    "_is_terminal",
+    "_select_orphans",
+    "_sweep_once",
+    "handler",
 ]

@@ -10,23 +10,22 @@ from __future__ import annotations
 import json
 import logging
 import uuid
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from typing import Annotated, Any
 
-from fastapi import Depends, FastAPI, Header, HTTPException, UploadFile, File
+from fastapi import Depends, FastAPI, File, Header, HTTPException, UploadFile
 from pydantic import BaseModel
 
 from ..config import get_settings
 from ..data.db import session_scope
-from ..data.models import Tenant, ReviewTask, Correction
+from ..data.models import Correction, ReviewTask, Tenant
 from ..data.repositories import (
+    CorrectionRepo,
     DocumentRepo,
     ReviewTaskRepo,
-    CorrectionRepo,
     TenantRepo,
 )
 from ..data.tenancy import (
-    _current_tenant,
     reset_current_tenant,
     set_current_tenant,
 )
@@ -126,7 +125,7 @@ def issue_token(
     from jose import jwt
 
     settings = get_settings()
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     ttl = ttl_minutes if ttl_minutes is not None else settings.jwt_default_ttl_minutes
     return jwt.encode(
         {
@@ -202,15 +201,15 @@ def create_app() -> FastAPI:
     def upload_document(
         principal: Annotated[Principal, Depends(require_principal)],
         kind: str,
-        file: UploadFile = File(...),
+        file: UploadFile = File(...),  # noqa: B008 — FastAPI dependency idiom; File() must be in the default
     ) -> dict[str, Any]:
         """Stream the upload bytes, kick off the pipeline, return doc id.
 
         Minimum viable: reads the body in-memory (dev). Prod streams to S3
         before extraction; the ``source_uri`` field already supports s3://.
         """
-        from ..engines.parsing import PdfPlumberProvider
         from ..engines.extraction import StubExtractor
+        from ..engines.parsing import PdfPlumberProvider
         from ..workflow import run_pipeline
 
         set_current_tenant(principal.tenant_id)
@@ -230,8 +229,7 @@ def create_app() -> FastAPI:
                 )
             except TenancyError as exc:
                 raise HTTPException(403, str(exc))
-            except Exception as exc:
-                # Parser errors are user input errors, not server bugs.
+            except Exception as exc:  # noqa: BLE001 — parser errors are user-input, surface as 400
                 raise HTTPException(400, f"parse failed: {exc.__class__.__name__}: {exc}")
         return {"document_id": out.document_id, "status": out.status}
 
@@ -311,8 +309,8 @@ def create_app() -> FastAPI:
                 # SQLite round-trips naive UTC; coerce for safe compare.
                 exp = task.callback_expires_at
                 if exp.tzinfo is None:
-                    exp = exp.replace(tzinfo=timezone.utc)
-                if exp < datetime.now(timezone.utc):
+                    exp = exp.replace(tzinfo=UTC)
+                if exp < datetime.now(UTC):
                     task.status = "expired"
                     raise HTTPException(410, "task expired")
             if task.tier == "strict" and principal.role not in ("senior", "platform-admin"):
@@ -361,8 +359,8 @@ def create_app() -> FastAPI:
                         error="Praj.ReviewRejected",
                         cause=body.get("reviewer_notes") or "rejected by reviewer",
                     )
-                except Exception as exc:  # operator-visible, not user-visible
-                    logger.exception("SFN send_task_failure failed: %s", exc)
+                except Exception:
+                    logger.exception("SFN send_task_failure failed")
             else:
                 sfn_sender = getattr(app.state, "sfn_sender", _send_task_success)
                 try:
@@ -377,7 +375,7 @@ def create_app() -> FastAPI:
                             "reviewer_notes": body.get("reviewer_notes"),
                         }
                     })
-                except Exception as exc:  # operator-visible, not user-visible
+                except Exception as exc:  # noqa: BLE001 — stamp retry row for sweeper; message type-only (info-leak guard)
                     # Phase 9 — stamp callback_retries + callback_last_error
                     # so the orphan sweeper picks this row up on its next tick.
                     # Security-H info-leak — the raw exception message can

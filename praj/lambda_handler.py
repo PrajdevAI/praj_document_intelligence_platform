@@ -80,12 +80,10 @@ def _migrate_auth_ok(event: dict, context: Any) -> bool:
     if not hmac.compare_digest(supplied, expected):
         return False
     arn = getattr(context, "invoked_function_arn", "") or ""
-    if arn.endswith(":live"):
-        return False
-    return True
+    return not arn.endswith(":live")
 
 
-def handler(event: Any, context: Any):  # noqa: ANN401 — Lambda contract
+def handler(event: Any, context: Any):
     # Direct-invoke migrate action. API Gateway proxy events are dicts with
     # a `version`/`routeKey` shape; the `action` key never appears there, so
     # this check is safe against accidental API-side hits.
@@ -130,6 +128,6 @@ def handler(event: Any, context: Any):  # noqa: ANN401 — Lambda contract
                 if deps_cm is not None:
                     try:
                         deps_cm.__exit__(None, None, None)
-                    except Exception:  # noqa: BLE001
+                    except Exception:  # noqa: BLE001, S110 — cleanup must not mask the stage error
                         pass
     return _mangum(event, context)

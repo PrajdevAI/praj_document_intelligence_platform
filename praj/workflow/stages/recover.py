@@ -17,15 +17,15 @@ Deps consumed: ``checkpoint_store``, ``ingest_bucket``, ``schema``,
 """
 from __future__ import annotations
 
-from typing import Any, Mapping
+from collections.abc import Mapping
+from typing import Any
 
-from ...engines.extraction import Pointer, ExtractionResult
+from ...engines.extraction import ExtractionResult, Pointer
 from ...engines.recovery import RecoveryContext, run_ladder
 from ...engines.verifier import CheckResult, verify
 from ...errors import NeedsHuman, SpendCapExceeded
 from ..stage_dispatcher import register_stage
 from . import _checkpoint
-
 
 _STAGE = "recover"
 

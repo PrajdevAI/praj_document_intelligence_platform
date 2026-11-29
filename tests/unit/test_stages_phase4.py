@@ -8,7 +8,6 @@ import pytest
 
 from praj.engines.extraction import Pointer, StubExtractor
 from praj.errors import SpendCapExceeded, ValidationFailed
-from praj.schemas import get_registry
 from praj.workflow import stages  # noqa: F401
 from praj.workflow.stage_dispatcher import dispatch, register_stage
 from praj.workflow.stages._checkpoint import (

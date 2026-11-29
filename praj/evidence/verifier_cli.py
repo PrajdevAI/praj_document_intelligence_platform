@@ -23,7 +23,6 @@ import typer
 from . import HmacSigner, canonical_json, sha256_hex, verify_pack
 from .kms_signer import verify_with_public_key
 
-
 app = typer.Typer(help="Verify a Praj evidence pack offline.")
 
 
@@ -55,7 +54,7 @@ def _peek_signature(pack_bytes: bytes) -> dict:
 @app.command()
 def verify(
     path: Path,
-    pubkey: Path | None = typer.Option(
+    pubkey: Path | None = typer.Option(  # noqa: B008 — Typer idiom: Option() must be in the default
         None,
         "--pubkey",
         help="PEM/DER public key for KMS-signed packs (RSASSA_PSS_*, ECDSA_*).",

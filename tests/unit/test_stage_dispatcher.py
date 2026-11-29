@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import pytest
 
+from praj.data.tenancy import current_tenant
 from praj.errors import TenancyError
 from praj.observability import CostLedger
 from praj.workflow.stage_dispatcher import (
@@ -29,7 +30,6 @@ from praj.workflow.stage_dispatcher import (
     registered_stages,
     validate_payload,
 )
-from praj.data.tenancy import current_tenant
 
 
 def _base_payload(**over):

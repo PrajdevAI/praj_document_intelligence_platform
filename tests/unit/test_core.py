@@ -15,7 +15,6 @@ from praj.observability import CostLedger
 from praj.schemas import get_registry
 from praj.security import detect, mask
 
-
 # ---------- config -------------------------------------------------------
 
 
@@ -112,7 +111,8 @@ def test_verify_evidence_missing_block():
     # Pointer to a block that does not exist in the layer.
     result = StubExtractor(pointers={}).extract(blocks, kind="invoice")
     # Inject a bogus pointer post-hoc so copy_value fails.
-    from praj.engines.extraction import ExtractionResult, Pointer as P
+    from praj.engines.extraction import ExtractionResult
+    from praj.engines.extraction import Pointer as P
     result = ExtractionResult(
         pointers={"invoice_number": P(block_ids=("bX",), join=None)},
         values={"invoice_number": "x"},

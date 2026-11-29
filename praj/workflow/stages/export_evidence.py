@@ -17,12 +17,12 @@ in effect; see the EnqueueReview caller in workflow.run_pipeline.
 """
 from __future__ import annotations
 
-from typing import Any, Mapping
+from collections.abc import Mapping
+from typing import Any
 
 from ...data.repositories import DocumentRepo, ReviewTaskRepo
 from ..stage_dispatcher import register_stage
 from . import _checkpoint
-
 
 _STAGE = "export_evidence"
 

@@ -162,7 +162,7 @@ def test_tenant_inference_profile_override(stub_client, monkeypatch):
     # Stubber's expected_params can be picky — fall back to a lenient assertion.
     try:
         result = ex.extract(_blocks(), kind="invoice")
-    except Exception:
+    except Exception:  # noqa: BLE001 — stubber picky-params fallback across botocore versions
         # If expected_params is strict about content, deactivate and retry
         # using the simpler "any params" response. The override is proved by
         # a second, separate test below in any case.

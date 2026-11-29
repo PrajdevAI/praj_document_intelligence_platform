@@ -7,9 +7,10 @@ emits a CloudWatch custom metric; the adapter interface is ``emit_metric``.
 from __future__ import annotations
 
 import logging
+from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Any, Iterator
+from typing import Any
 
 from ..data.models import CostPerDoc
 from ..data.repositories import CostRepo
@@ -17,7 +18,7 @@ from ..data.repositories import CostRepo
 try:
     from opentelemetry import trace
     from opentelemetry.sdk.trace import TracerProvider
-    from opentelemetry.sdk.trace.export import SimpleSpanProcessor, ConsoleSpanExporter
+    from opentelemetry.sdk.trace.export import ConsoleSpanExporter, SimpleSpanProcessor
 except ImportError:  # pragma: no cover
     trace = None  # type: ignore[assignment]
 

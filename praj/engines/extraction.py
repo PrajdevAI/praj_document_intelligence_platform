@@ -11,12 +11,12 @@ use a ``StubExtractor`` that returns a canned pointer dict. The prod
 from __future__ import annotations
 
 import re
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Mapping, Protocol, Sequence
+from typing import Protocol
 
 from ..errors import ValidationFailed
 from .parsing import Block
-
 
 JOIN_RULES = ("concat_none", "concat_whitespace", "sum", "pick_first")
 

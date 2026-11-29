@@ -79,7 +79,7 @@ class _S3CheckpointStore:
         bucket, key = self._parse(uri)
         try:
             resp = self._s3.get_object(Bucket=bucket, Key=key)
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             if "NoSuchKey" in str(exc):
                 return None
             raise
@@ -89,7 +89,7 @@ class _S3CheckpointStore:
         bucket, key = self._parse(uri)
         try:
             self._s3.delete_object(Bucket=bucket, Key=key)
-        except Exception:  # noqa: BLE001 — best-effort cleanup
+        except Exception:  # noqa: BLE001, S110 — best-effort cleanup of orphaned checkpoint
             pass
 
 

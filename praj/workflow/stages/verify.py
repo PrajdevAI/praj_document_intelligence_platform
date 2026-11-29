@@ -14,14 +14,14 @@ Deps consumed:
 """
 from __future__ import annotations
 
-from typing import Any, Mapping
+from collections.abc import Mapping
+from typing import Any
 
 from ...engines.extraction import ExtractionResult, Pointer
 from ...engines.verifier import CheckResult, verify
 from ...errors import EvidenceMismatch, ValidationFailed
 from ..stage_dispatcher import register_stage
 from . import _checkpoint
-
 
 _STAGE = "verify"
 

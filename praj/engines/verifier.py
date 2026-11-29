@@ -15,8 +15,8 @@ advisory for relaxed.
 """
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Mapping, Sequence
 
 from ..errors import EvidenceMismatch
 from ..schemas import KindSchema
