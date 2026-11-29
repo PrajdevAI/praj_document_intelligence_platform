@@ -136,6 +136,12 @@ param(
     # (when -RunSfnSmoke is also set). Default off so SFN smoke stays
     # a pure read-only probe.
     [switch] $RunSweeperSmoke,
+    # DeployH-2 (2026-11-29) — skip the local docker build + ECR push
+    # inside Invoke-Package. Use when CI already published the image to
+    # ECR (GitHub Actions' docker-build job on main). Combined with
+    # -ImageTag <commit-sha>, deploy.ps1 only verifies the image exists
+    # in ECR and then proceeds to CFN. No Docker daemon required.
+    [switch] $SkipPackage,
     # Belt-and-suspenders for destroy-logical-db against a mis-pointed
     # cluster endpoint. Required IN ADDITION to the regex check below.
     [switch] $IAmSureThisIsNotProd
@@ -383,8 +389,34 @@ function Resolve-Parameters {
     } elseif (-not $script:ImageTag) {
         $script:ImageTag = $ImageTag
     }
-    $script:EcrRepo = "$AccountId.dkr.ecr.$Region.amazonaws.com/praj-api"
+    $script:EcrRepo = "$AccountId.dkr.ecr.$Region.amazonaws.com/praj-$Env-api"
     Write-Log "Resolved ImageTag=$($script:ImageTag) EcrRepo=$($script:EcrRepo)" 'INFO'
+}
+
+# -------------------------------------------------------------------
+# Phase 3 pre-check -- verify a CI-pushed image exists in ECR. Used when
+# -SkipPackage is set. Fails fast if the operator's -ImageTag was not
+# actually published by the GitHub Actions docker-build job (wrong SHA,
+# push failure, repo rename).
+# -------------------------------------------------------------------
+function Assert-EcrImageExists {
+    param(
+        [Parameter(Mandatory)][string] $Repo,  # <acct>.dkr.ecr.<region>.amazonaws.com/<name>
+        [Parameter(Mandatory)][string] $Tag
+    )
+    $repoName = ($Repo -split '/')[-1]
+    Write-Log "ECR pre-check: describe-images $repoName:$Tag" 'INFO'
+    $probe = Invoke-Aws -Arguments @(
+        'ecr','describe-images',
+        '--repository-name', $repoName,
+        '--image-ids', "imageTag=$Tag",
+        '--region', $Region,
+        '--output', 'json'
+    )
+    if ($probe.ExitCode -ne 0) {
+        throw "ECR pre-check: image ${repoName}:${Tag} not found in region $Region (ExitCode=$($probe.ExitCode)). Confirm the GitHub Actions docker-build job published this SHA before re-running."
+    }
+    Write-Log "ECR pre-check: ok (${repoName}:${Tag} present)" 'INFO'
 }
 
 # -------------------------------------------------------------------
@@ -1122,11 +1154,21 @@ try {
 
     switch ($Action) {
         'plan' {
-            Invoke-Package -Mode 'plan'
+            if ($SkipPackage) {
+                Write-Log "Package: skipped (-SkipPackage); image expected at $($script:EcrRepo):$($script:ImageTag) from CI" 'INFO'
+                Assert-EcrImageExists -Repo $script:EcrRepo -Tag $script:ImageTag
+            } else {
+                Invoke-Package -Mode 'plan'
+            }
             Invoke-Plan
         }
         'apply' {
-            Invoke-Package -Mode 'apply'
+            if ($SkipPackage) {
+                Write-Log "Package: skipped (-SkipPackage); image expected at $($script:EcrRepo):$($script:ImageTag) from CI" 'INFO'
+                Assert-EcrImageExists -Repo $script:EcrRepo -Tag $script:ImageTag
+            } else {
+                Invoke-Package -Mode 'apply'
+            }
             Invoke-Apply
             Invoke-Migrations
         }

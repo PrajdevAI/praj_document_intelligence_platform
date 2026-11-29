@@ -179,25 +179,30 @@ jobs:
           name: praj-api-lambda-${{ github.sha }}
           path: /tmp/praj-api-lambda.tar
           retention-days: 14
-      # ECR push — operator enables by (1) creating an OIDC-trusted IAM role
-      # with ecr:PutImage/BatchCheckLayerAvailability/InitiateLayerUpload/
-      # UploadLayerPart/CompleteLayerUpload on the praj-${Env}-api
-      # repository, (2) setting repo secrets ECR_ROLE_ARN + ECR_REGISTRY +
-      # AWS_REGION, (3) deleting the `if: false` guard on the three steps
-      # below. Until then the build artifact is retrieved from
-      # Actions > Artifacts and `docker load`-ed on the operator laptop.
+      # ECR push — enabled on push to main only. PRs still build the image
+      # and upload the tar artifact, but never push to ECR. OIDC is used
+      # (no long-lived AWS secret in GitHub); the role + its scoped IAM
+      # policy live in AWS under PrajGitHubECRPushRole. ECR repository
+      # is praj-${Env}-api — this workflow targets staging.
       - name: Configure AWS credentials (OIDC)
-        if: ${{ false }}
+        if: github.ref == 'refs/heads/main' && github.event_name == 'push'
         uses: aws-actions/configure-aws-credentials@v4
         with:
           role-to-assume: ${{ secrets.ECR_ROLE_ARN }}
           aws-region: ${{ secrets.AWS_REGION }}
       - name: Login to ECR
-        if: ${{ false }}
+        if: github.ref == 'refs/heads/main' && github.event_name == 'push'
         uses: aws-actions/amazon-ecr-login@v2
       - name: Push to ECR
-        if: ${{ false }}
+        if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+        env:
+          ECR_REGISTRY: ${{ secrets.ECR_REGISTRY }}
+          IMAGE_SHA: ${{ github.sha }}
         run: |
+          set -euo pipefail
           docker load -i /tmp/praj-api-lambda.tar
-          docker tag praj-api:${{ github.sha }} ${{ secrets.ECR_REGISTRY }}/praj-api:${{ github.sha }}
-          docker push ${{ secrets.ECR_REGISTRY }}/praj-api:${{ github.sha }}
+          docker tag praj-api:${IMAGE_SHA} ${ECR_REGISTRY}/praj-staging-api:${IMAGE_SHA}
+          docker tag praj-api:${IMAGE_SHA} ${ECR_REGISTRY}/praj-staging-api:main
+          docker push ${ECR_REGISTRY}/praj-staging-api:${IMAGE_SHA}
+          docker push ${ECR_REGISTRY}/praj-staging-api:main
+          echo "::notice title=ECR push::pushed praj-staging-api:${IMAGE_SHA} and :main"
