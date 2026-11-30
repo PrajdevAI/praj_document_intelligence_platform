@@ -113,6 +113,77 @@ def test_app_function_invoke_permission_source_arn_shape():
     )
 
 
+def test_lambda_execution_role_has_no_access_to_migrate_db_secret():
+    """DeployH-9: M-2 isolation guard. LambdaExecutionRole must NOT list
+    MigrateDbSecretArn in any Resource or env var; migrate credentials
+    may only enter the Lambda via the operator-signed invoke payload.
+    Any explicit reference would re-open the master-equivalent surface.
+    """
+    text = _template_text()
+    m = re.search(
+        r"^  LambdaExecutionRole:\s*\n(.*?)^  [A-Z]\w+:\s*\n",
+        text,
+        flags=re.MULTILINE | re.DOTALL,
+    )
+    assert m is not None, "LambdaExecutionRole block not found"
+    role_block = m.group(1)
+    # Comments legitimately *describe* the M-2 isolation; filter them
+    # out so we only check real YAML content (Resource lines, env vars).
+    role_body = "\n".join(
+        line for line in role_block.splitlines()
+        if not line.lstrip().startswith("#")
+    )
+    assert "MigrateDbSecretArn" not in role_body, (
+        "DeployH-9: LambdaExecutionRole must NOT reference "
+        "MigrateDbSecretArn in any Resource/env (M-2 isolation). "
+        "Comments are OK -- live YAML content is not."
+    )
+
+    # AppFunction env Variables block must also not carry it.
+    m2 = re.search(
+        r"^  AppFunction:\s*\n(.*?)^  [A-Z]\w+:\s*\n",
+        text,
+        flags=re.MULTILINE | re.DOTALL,
+    )
+    assert m2 is not None, "AppFunction block not found"
+    fn_body = "\n".join(
+        line for line in m2.group(1).splitlines()
+        if not line.lstrip().startswith("#")
+    )
+    assert "MigrateDbSecretArn" not in fn_body, (
+        "DeployH-9: AppFunction env must NOT carry MigrateDbSecretArn. "
+        "The only path for migrator credentials is the invoke payload."
+    )
+
+
+def test_s3_endpoint_route_table_attach_command_output_exists():
+    """DeployH-9: VpcEndpointS3 is created with RouteTableIds=[] because
+    CFN cannot infer the route tables for operator-supplied subnets.
+    The stack MUST emit an S3EndpointRouteTableAttachCommand output so
+    the operator has an explicit prompt for the post-apply attach --
+    without it, Lambda-to-S3 silently times out at runtime (no NAT).
+    """
+    text = _template_text()
+    assert "S3EndpointRouteTableAttachCommand:" in text, (
+        "DeployH-9: template must expose "
+        "S3EndpointRouteTableAttachCommand output -- the empty "
+        "RouteTableIds on VpcEndpointS3 is a runtime silent failure "
+        "without an operator prompt."
+    )
+    # The output's value must contain the operator-paste shape:
+    # `modify-vpc-endpoint ... --add-route-table-ids`.
+    m = re.search(
+        r"S3EndpointRouteTableAttachCommand:.*?Value:.*?(?=\n  [A-Za-z]|\nOutputs|\Z)",
+        text,
+        flags=re.DOTALL,
+    )
+    assert m is not None, "S3EndpointRouteTableAttachCommand Value block missing"
+    assert "modify-vpc-endpoint" in m.group(0) and "add-route-table-ids" in m.group(0), (
+        "DeployH-9: the output must emit the real "
+        "`modify-vpc-endpoint --add-route-table-ids` command shape."
+    )
+
+
 def test_depends_on_races_the_audit_flagged_are_pinned():
     text = _template_text()
     checks = [

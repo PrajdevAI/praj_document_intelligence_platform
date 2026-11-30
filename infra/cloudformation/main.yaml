@@ -894,6 +894,14 @@ Resources:
                   - kms:Sign
                   - kms:GetPublicKey
                 Resource: !GetAtt TenantSigningKey.Arn
+              # DeployH-9 (2026-11-30) — ExistingDbSecretArn is expected
+              # to be encrypted either with aws/secretsmanager (AWS-managed
+              # key; auto-delegated via IAM identity) OR with TenantKmsKey
+              # (granted below). If the operator re-keys the secret to a
+              # different CMK, add that CMK's ARN to this Resource list;
+              # the Lambda cold-start secret-fetch will otherwise fail
+              # with kms:Decrypt AccessDeniedException. The runtime path
+              # never touches MigrateDbSecretArn (M-2 isolation).
               - Effect: Allow
                 Action:
                   - kms:Decrypt
@@ -1932,6 +1940,23 @@ Outputs:
       - DbSg: !If [CreateDbCluster, !GetAtt AuroraSecurityGroup.GroupId, !Ref ExistingDbSecurityGroupId]
         DbPort: !If [CreateDbCluster, "5432", !Ref ExistingDbPort]
         LambdaSg: !GetAtt LambdaSecurityGroup.GroupId
+  # DeployH-9 (2026-11-30): VpcEndpointS3 is created with RouteTableIds=[]
+  # because CFN cannot infer which route tables serve the operator-supplied
+  # PrivateSubnetIds without a custom resource. Without this manual attach,
+  # Lambda-to-S3 calls time out at runtime (no NAT in the stack). This
+  # output emits the paste-and-run PowerShell snippet the operator runs
+  # ONCE after apply completes. Condition is attached so the output is
+  # suppressed when CreateVpcEndpoints=false.
+  S3EndpointRouteTableAttachCommand:
+    Condition: CreateVpcEndpoints
+    Description: >
+      Run ONCE after apply: attach the S3 gateway endpoint to the private-
+      subnet route tables. The empty RouteTableIds on VpcEndpointS3 means
+      the endpoint routes zero S3 traffic until this executes.
+    Value: !Sub
+      - "$Rtbs = (aws ec2 describe-route-tables --region ${AWS::Region} --filters Name=association.subnet-id,Values=${Subnets} --query 'RouteTables[].RouteTableId' --output text) -split '\\s+' | Where-Object { $_ }; foreach ($R in $Rtbs) { aws ec2 modify-vpc-endpoint --region ${AWS::Region} --vpc-endpoint-id ${VpcEpS3} --add-route-table-ids $R }"
+      - Subnets: !Join [",", !Ref PrivateSubnetIds]
+        VpcEpS3: !Ref VpcEndpointS3
   DbEndpointInUse:
     Description: Writer endpoint hostname the Lambda app will connect to.
     Value: !If
