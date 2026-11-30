@@ -228,6 +228,30 @@ Resources:
             Condition:
               StringEquals:
                 aws:SourceAccount: !Sub "${AWS::AccountId}"
+          # DeployH-8 (2026-11-30): S3 bucket notification destinations
+          # that are CMK-encrypted require the S3 service principal to
+          # call kms:GenerateDataKey + kms:Decrypt. IngestBucket's
+          # QueueConfigurations at line ~319 point at IngestQueue, which
+          # is SSE-KMS'd with this CMK (line ~378). Without this grant,
+          # the S3 CreateBucket call fails at destination-validation
+          # time with "Unable to validate the following destination
+          # configurations (Service: S3, Status Code: 400)" --
+          # observed in staging apply 2026-11-30T16:22. SourceAccount
+          # scopes the grant to this account's S3 service only.
+          # Reference:
+          # https://docs.aws.amazon.com/AmazonSQS/latest/developerguide/sqs-key-management.html
+          # https://docs.aws.amazon.com/AmazonS3/latest/userguide/bucket-encryption.html
+          - Sid: AllowS3NotificationEncryption
+            Effect: Allow
+            Principal:
+              Service: s3.amazonaws.com
+            Action:
+              - kms:Decrypt
+              - kms:GenerateDataKey*
+            Resource: "*"
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Sub "${AWS::AccountId}"
           # Deferred (DeployH-7 scope note). The RDS AuroraCluster at
           # line ~634 also references KmsKeyId=!GetAtt TenantKmsKey.Arn
           # for StorageEncrypted, but its resource is behind the
@@ -277,6 +301,13 @@ Resources:
     Type: AWS::S3::Bucket
     DeletionPolicy: Retain
     UpdateReplacePolicy: Retain
+    # DeployH-8 (2026-11-30): S3 validates NotificationConfiguration
+    # destinations (QueueConfigurations -> IngestQueue) at bucket
+    # creation by calling sqs:SendMessage on a test probe. The
+    # IngestQueuePolicy below must be attached BEFORE this probe.
+    # !Ref IngestQueue only orders the queue, not the policy;
+    # DependsOn: IngestQueuePolicy forces the serialisation.
+    DependsOn: IngestQueuePolicy
     Properties:
       BucketName: !Sub "praj-${Env}-${AWS::AccountId}-ingest"
       VersioningConfiguration:
@@ -637,6 +668,14 @@ Resources:
 
   IngestLambdaEventMapping:
     Type: AWS::Lambda::EventSourceMapping
+    # DeployH-8c (2026-11-30): AWS::Lambda::EventSourceMapping validates
+    # the function's inline SQS ReceiveMessage/DeleteMessage permissions
+    # at CREATE. !Ref IngestLambda orders the function but not the
+    # role's inline Policies attachment -- DependsOn: IngestLambdaRole
+    # forces the role (with Policies: inline) to commit first so the
+    # mapping does not fail intermittently with
+    # InvalidParameterValueException: role lacks ReceiveMessage.
+    DependsOn: IngestLambdaRole
     Properties:
       BatchSize: 1
       EventSourceArn: !GetAtt IngestQueue.Arn
@@ -1014,6 +1053,12 @@ Resources:
   # Every route except /health inherits the JWT authorizer.
   HttpApiDefaultRoute:
     Type: AWS::ApiGatewayV2::Route
+    # DeployH-8c (2026-11-30): HTTP API routes activate immediately once
+    # the stage is deployed. DependsOn: AppFunctionInvokePermission
+    # prevents the first invocation after stack-create from 500ing on a
+    # missing lambda:InvokeFunction permission while the Permission
+    # resource is still propagating.
+    DependsOn: AppFunctionInvokePermission
     Properties:
       ApiId: !Ref HttpApi
       RouteKey: "$default"
@@ -1025,6 +1070,7 @@ Resources:
   # returns {"status":"ok"} — used by the smoke test.
   HttpApiHealthRoute:
     Type: AWS::ApiGatewayV2::Route
+    DependsOn: AppFunctionInvokePermission  # DeployH-8c (same reason as DefaultRoute above)
     Properties:
       ApiId: !Ref HttpApi
       RouteKey: "GET /health"
@@ -1047,10 +1093,14 @@ Resources:
       FunctionName: !Ref AppFunctionAlias
       Action: lambda:InvokeFunction
       Principal: apigateway.amazonaws.com
-      # Tightened from "/*" to the $default stage's wildcard route; the
-      # HTTP API only uses the $default stage so this is the minimum
-      # grant the integration needs.
-      SourceArn: !Sub "arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${HttpApi}/*/$default/*"
+      # DeployH-8d (2026-11-30): HTTP API execute-api ARN is
+      # <api-id>/<stage>/<METHOD>/<path>. The prior pattern
+      # "/*/$default/*" set STAGE=* and METHOD=$default -- real
+      # invocations carry METHOD=GET/POST/etc., so every request would
+      # 403. Corrected to "/$default/*/*": stage=$default (only stage),
+      # METHOD=* (any), path=* (any). Still scoped to the $default
+      # stage so it remains minimum-privilege.
+      SourceArn: !Sub "arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${HttpApi}/$default/*/*"
 
   # ---------- VPC endpoints (gated) ------------------------------------
   # Lambda-in-VPC still needs these for egress without NAT. Lambda service
@@ -1662,6 +1712,14 @@ Resources:
 
   TextractCompletionSubscription:
     Type: AWS::SNS::Subscription
+    # DeployH-8c (2026-11-30): SNS Lambda-protocol subscriptions are
+    # auto-confirmed and SNS can invoke the subscribed function
+    # immediately after creation. DependsOn:
+    # TextractCompletionPermission guarantees the Lambda::Permission
+    # resource (Principal: sns.amazonaws.com, SourceArn:
+    # !Ref TextractCompletionTopic) is committed before the first
+    # publish from Textract arrives.
+    DependsOn: TextractCompletionPermission
     Properties:
       Protocol: lambda
       TopicArn: !Ref TextractCompletionTopic
@@ -1798,6 +1856,11 @@ Resources:
   # {"on_demand": true} to AlertTopic to trigger an off-schedule sweep.
   OrphanSweeperSnsSubscription:
     Type: AWS::SNS::Subscription
+    # DeployH-8c (2026-11-30): same race as TextractCompletionSubscription
+    # above -- SNS Lambda-protocol subscriptions invoke the Lambda
+    # before the sibling Lambda::Permission commits if ordering is
+    # left to CFN's implicit graph.
+    DependsOn: OrphanSweeperSnsInvokePermission
     Properties:
       Protocol: lambda
       TopicArn: !Ref AlertTopic
