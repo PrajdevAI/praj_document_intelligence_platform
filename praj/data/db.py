@@ -51,11 +51,48 @@ def session_scope() -> Iterator[Session]:
     s: Session = factory()
     try:
         if s.get_bind().dialect.name == "postgresql":
+            from sqlalchemy.exc import ProgrammingError
+
             from .tenancy import _current_tenant, apply_rls_session_var
 
             tid = _current_tenant.get()
-            if tid:
-                apply_rls_session_var(s, tid)
+            # R2 (2026-11-30): refuse Postgres session_scope without a
+            # tenant. A silent master-run reopens the G2 hole — any
+            # caller that forgets set_current_tenant() would run with
+            # BYPASSRLS. Cross-tenant work must use session_scope_privileged().
+            if not tid:
+                raise RuntimeError(
+                    "session_scope() requires an active tenant on Postgres. "
+                    "Call set_current_tenant(tid) before opening the context, "
+                    "or use session_scope_privileged() for cross-tenant "
+                    "enumeration (orphan sweeper pattern)."
+                )
+            apply_rls_session_var(s, tid)
+            # G2 (2026-11-30): switch to the restricted praj_app role
+            # for the duration of this tx. Master connects (BYPASSRLS),
+            # SET LOCAL reverts at COMMIT/ROLLBACK, and within the tx
+            # the effective role is praj_app (NOBYPASSRLS per
+            # scripts/db/bootstrap-staging.sql). RLS is now backed by
+            # the connecting role, not just by FORCE RLS on the owner.
+            # Alembic never takes this path (own connection), and the
+            # orphan sweeper's session_scope_privileged skips the switch.
+            try:
+                s.execute(text("SET LOCAL ROLE praj_app"))
+            except ProgrammingError as exc:
+                # R1 (2026-11-30): InsufficientPrivilege (SQLSTATE 42501)
+                # means either bootstrap-staging.sql has not run against
+                # this cluster, or the master credential has lost
+                # praj_app membership (e.g. post-rotation to a scoped
+                # role). Re-raise with an actionable message instead of
+                # the opaque psycopg2 trace.
+                raise RuntimeError(
+                    "session_scope() failed to SET LOCAL ROLE praj_app. "
+                    "Either scripts/db/bootstrap-staging.sql has not run "
+                    "against this cluster, or the connecting role has "
+                    "lost praj_app membership after a secret rotation. "
+                    "Re-run bootstrap-staging.sql under the current "
+                    "master credential."
+                ) from exc
         yield s
         s.commit()
     except Exception:

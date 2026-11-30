@@ -91,14 +91,31 @@ Parameters:
     Default: "praj_staging"
     Description: Logical database name inside the pre-provisioned cluster.
   ExistingDbSecretArn:
-    # cfn-lint W1030 is suppressed because the empty default is only used
-    # when BringYourOwnDb=false; the Rules block enforces non-empty when true.
+    # M-2 (2026-11-30): this ARN now points at the praj_app RUNTIME
+    # secret (NOT the master, NOT praj_migrator). AppFunction's IAM role
+    # is scoped to read only this ARN. See MigrateDbSecretArn below for
+    # the migration-credential path. cfn-lint W1030 is suppressed
+    # because the empty default is only used when BringYourOwnDb=false;
+    # the Rules block enforces non-empty when true.
     Type: String
     Default: ""
     AllowedPattern: '^$|^arn:aws[A-Za-z-]*:secretsmanager:[a-z0-9-]+:[0-9]{12}:secret:.+$'
     Description: >
-      Secrets Manager ARN for the pre-provisioned DB. JSON must carry
-      {username, password, engine, host, port, dbname, db_url, jwt_secret}.
+      Secrets Manager ARN for the praj_app RUNTIME credentials. JSON body
+      must carry {username, password, engine, host, port, dbname}. Must
+      NOT hold master or praj_migrator credentials. Consumed only by the
+      AppFunction Lambda execution role.
+  MigrateDbSecretArn:
+    # M-2 (2026-11-30): new ARN for the praj_migrator role consumed ONLY
+    # by MigrateFunction Lambda. AppFunction has NO GetSecretValue grant
+    # on this ARN -- runtime cannot read migration credentials.
+    Type: String
+    Default: ""
+    AllowedPattern: '^$|^arn:aws[A-Za-z-]*:secretsmanager:[a-z0-9-]+:[0-9]{12}:secret:.+$'
+    Description: >
+      Secrets Manager ARN for the praj_migrator role used by MigrateFunction
+      for Alembic migrations. JSON body: {username, password, engine, host,
+      port, dbname}. Required when BringYourOwnDb=true.
   ExistingDbSecurityGroupId:
     Type: String
     Default: ""
@@ -128,6 +145,10 @@ Rules:
         AssertDescription: ExistingDbClusterEndpoint is required when BringYourOwnDb=true.
       - Assert: !Not [!Equals [!Ref ExistingDbSecretArn, ""]]
         AssertDescription: ExistingDbSecretArn is required when BringYourOwnDb=true.
+      - Assert: !Not [!Equals [!Ref MigrateDbSecretArn, ""]]
+        AssertDescription: MigrateDbSecretArn is required when BringYourOwnDb=true (M-2).
+      - Assert: !Not [!Equals [!Ref MigrateDbSecretArn, !Ref ExistingDbSecretArn]]
+        AssertDescription: MigrateDbSecretArn and ExistingDbSecretArn must be distinct ARNs so runtime cannot read migration credentials (M-2).
       - Assert: !Not [!Equals [!Ref ExistingDbSecurityGroupId, ""]]
         AssertDescription: ExistingDbSecurityGroupId is required when BringYourOwnDb=true.
       - Assert: !Not [!Equals [!Ref ExistingDbName, ""]]
@@ -708,6 +729,13 @@ Resources:
               - Effect: Allow
                 Action:
                   - secretsmanager:GetSecretValue
+                # M-2 (2026-11-30): intentionally does NOT include
+                # MigrateDbSecretArn. Runtime Lambda cannot GetSecretValue
+                # on the praj_migrator secret -- migrate action receives
+                # decoded credentials inline via the invoke event (see
+                # deploy.ps1 Invoke-Migrations + praj/lambda_handler.py
+                # migrate branch). Zero code path in the runtime context
+                # can reach migration credentials.
                 Resource:
                   - !If [CreateDbCluster, !Ref DbSecretArn, !Ref ExistingDbSecretArn]
                   - !Ref JwtSecret
@@ -1627,6 +1655,13 @@ Resources:
               - Effect: Allow
                 Action:
                   - secretsmanager:GetSecretValue
+                # M-2 (2026-11-30): intentionally does NOT include
+                # MigrateDbSecretArn. Runtime Lambda cannot GetSecretValue
+                # on the praj_migrator secret -- migrate action receives
+                # decoded credentials inline via the invoke event (see
+                # deploy.ps1 Invoke-Migrations + praj/lambda_handler.py
+                # migrate branch). Zero code path in the runtime context
+                # can reach migration credentials.
                 Resource:
                   - !If [CreateDbCluster, !Ref DbSecretArn, !Ref ExistingDbSecretArn]
                   - !Ref JwtSecret
@@ -1723,6 +1758,17 @@ Resources:
       KmsMasterKeyId: alias/aws/sns
 
 Outputs:
+  MigrateDbSecretArnEcho:
+    # M-2 (2026-11-30): echoes the migrate secret ARN so the operator
+    # can confirm from CFN describe-stacks which secret deploy.ps1 will
+    # fetch at migrate time. The AppFunction role has NO GetSecretValue
+    # grant on this ARN -- see the inline comment at AppFunction role.
+    Value: !Ref MigrateDbSecretArn
+    Description: >
+      Migrate-credential ARN (praj_migrator). Consumed only by
+      deploy.ps1 Invoke-Migrations under the operator's AWS identity;
+      passed inline to the Lambda invoke event. Runtime Lambda role
+      has no GetSecretValue grant on this ARN.
   IngestBucketName:
     Value: !Ref IngestBucket
     Export:

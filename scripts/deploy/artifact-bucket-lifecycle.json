@@ -1,0 +1,12 @@
+{
+  "Rules": [
+    {
+      "ID": "expire-template-objects-90d",
+      "Status": "Enabled",
+      "Filter": { "Prefix": "templates/" },
+      "Expiration": { "Days": 90 },
+      "NoncurrentVersionExpiration": { "NoncurrentDays": 30 },
+      "AbortIncompleteMultipartUpload": { "DaysAfterInitiation": 7 }
+    }
+  ]
+}

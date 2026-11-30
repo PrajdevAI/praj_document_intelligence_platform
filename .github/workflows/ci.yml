@@ -202,7 +202,5 @@ jobs:
           set -euo pipefail
           docker load -i /tmp/praj-api-lambda.tar
           docker tag praj-api:${IMAGE_SHA} ${ECR_REGISTRY}/praj-staging-api:${IMAGE_SHA}
-          docker tag praj-api:${IMAGE_SHA} ${ECR_REGISTRY}/praj-staging-api:main
           docker push ${ECR_REGISTRY}/praj-staging-api:${IMAGE_SHA}
-          docker push ${ECR_REGISTRY}/praj-staging-api:main
-          echo "::notice title=ECR push::pushed praj-staging-api:${IMAGE_SHA} and :main"
+          echo "::notice title=ECR push::pushed praj-staging-api:${IMAGE_SHA}"

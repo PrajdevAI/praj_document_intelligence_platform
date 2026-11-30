@@ -37,30 +37,56 @@ _mangum = Mangum(app, lifespan="off")
 _STAGE_PREFIX = "stage:"
 
 
-def _run_alembic_upgrade_head() -> dict[str, Any]:
-    # Local imports keep the warm path free of alembic cost; the Lambda
-    # init cost is already paid on cold start, but importing alembic
-    # only on the migrate branch matches principle of least work.
+def _run_alembic_upgrade_head(db_credentials: dict | None = None) -> dict[str, Any]:
+    # Local imports keep the warm path free of alembic cost.
     from alembic import command
     from alembic.config import Config
     from alembic.script import ScriptDirectory
 
-    # The Dockerfile `lambda` target copies `alembic.ini` + the `praj`
-    # package (including `praj/data/migrations/`) into /var/task.
     task_root = os.environ.get("LAMBDA_TASK_ROOT", "/var/task")
     ini_path = os.path.join(task_root, "alembic.ini")
     scripts_abs = os.path.join(task_root, "praj", "data", "migrations")
     if not os.path.isdir(scripts_abs):
         return {"status": "error", "reason": f"migrations dir missing at {scripts_abs}"}
 
+    # M-2 (2026-11-30): if the invoke event carries db_credentials
+    # (praj_migrator credentials fetched by deploy.ps1 under the
+    # operator's AWS identity), assemble a URL and override the cached
+    # settings for this process only. The runtime Lambda path never
+    # calls this function AND has no GetSecretValue grant on the
+    # migrate secret, so migration credentials never reach the runtime
+    # context.
+    if db_credentials:
+        from urllib.parse import quote
+        required = ("username", "password", "host", "port", "dbname")
+        missing = [k for k in required if not db_credentials.get(k)]
+        if missing:
+            return {"status": "error", "reason": f"db_credentials missing keys: {missing}"}
+        migrate_url = "postgresql+psycopg://{u}:{p}@{h}:{port}/{db}".format(
+            u=quote(str(db_credentials["username"]), safe=""),
+            p=quote(str(db_credentials["password"]), safe=""),
+            h=db_credentials["host"],
+            port=db_credentials["port"],
+            db=db_credentials["dbname"],
+        )
+        os.environ["PRAJ_DB_URL"] = migrate_url
+        # Clear the @lru_cache so praj.data.migrations.env picks up
+        # the new URL on its next get_settings() call.
+        from praj.config import get_settings
+        get_settings.cache_clear()
+
     cfg = Config(ini_path)
-    # Pin script_location to the absolute path inside the Lambda image so
-    # alembic does not resolve it against CWD (which is not /var/task
-    # under every Lambda runtime version).
     cfg.set_main_option("script_location", scripts_abs)
-    # praj.data.migrations.env reads the URL from praj.config.get_settings()
-    # itself, so we don't set sqlalchemy.url here.
-    command.upgrade(cfg, "head")
+    try:
+        command.upgrade(cfg, "head")
+    finally:
+        # Scrub the migrate URL from env regardless of outcome so the
+        # runtime path (if the same container is re-used for a non-
+        # migrate invocation on a warm start) cannot reach it.
+        if db_credentials:
+            os.environ.pop("PRAJ_DB_URL", None)
+            from praj.config import get_settings
+            get_settings.cache_clear()
 
     script = ScriptDirectory.from_config(cfg)
     head = script.get_current_head()
@@ -92,7 +118,14 @@ def handler(event: Any, context: Any):
         if action == "migrate":
             if not _migrate_auth_ok(event, context):
                 return {"status": "forbidden"}
-            return _run_alembic_upgrade_head()
+            # M-2 (2026-11-30): operator (deploy.ps1 Invoke-Migrations)
+            # fetches praj_migrator credentials from the migrate secret
+            # under their own AWS identity and passes them inline. When
+            # the event omits db_credentials the function falls back to
+            # the settings URL (praj_app) -- historically supported but
+            # NOT recommended, since praj_app has no CREATE on schema
+            # public and Alembic will fail at the first op.create_table.
+            return _run_alembic_upgrade_head(event.get("db_credentials"))
         if isinstance(action, str) and action.startswith(_STAGE_PREFIX):
             # SFN entrypoint — dispatcher does its own validation and raises
             # on malformed payloads. Let exceptions bubble so SFN Retry/Catch

@@ -170,7 +170,13 @@ def test_rls_isolates_tenants(migrated):
 
 
 def test_session_scope_sets_rls_guc(migrated, monkeypatch):
-    """P0-1 — session_scope() applies apply_rls_session_var on Postgres."""
+    """P0-1 — session_scope() applies apply_rls_session_var on Postgres.
+
+    R4 (2026-11-30): also asserts that SET LOCAL ROLE praj_app took
+    effect inside the transaction (the G2 fix in
+    praj/data/db.py::session_scope). Without this assertion, the G2
+    wire-up had zero green/red test signal.
+    """
     from sqlalchemy import text as sa_text
 
     from praj.data import db as db_mod
@@ -188,10 +194,40 @@ def test_session_scope_sets_rls_guc(migrated, monkeypatch):
                 sa_text("SELECT current_setting('praj.tenant_id', true)")
             ).scalar()
             assert val == "t1", val
+            # R4 — SET LOCAL ROLE praj_app must have taken effect.
+            effective = s.execute(sa_text("SELECT current_user")).scalar()
+            assert effective == "praj_app", (
+                f"expected current_user='praj_app' after SET LOCAL ROLE, got {effective!r}"
+            )
     finally:
         from praj.data.tenancy import reset_current_tenant
 
         reset_current_tenant(token)
+        db_mod.reset_engine_for_tests()
+
+
+def test_session_scope_refuses_without_tenant_on_postgres(migrated, monkeypatch):
+    """R2 (2026-11-30): session_scope() must raise on Postgres when no
+    tenant is set, to prevent silent master-runs that would reopen the
+    G2 hole. Cross-tenant work uses session_scope_privileged() instead.
+    """
+    import pytest
+
+    from praj.data import db as db_mod
+    from praj.data.tenancy import _current_tenant
+
+    monkeypatch.setenv("PRAJ_DB_URL", PRAJ_PG_TEST_URL)
+    from praj.config import get_settings
+
+    get_settings.cache_clear()
+    db_mod.reset_engine_for_tests()
+    # Explicitly ensure the ContextVar is empty for this test.
+    assert not _current_tenant.get()
+    try:
+        with pytest.raises(RuntimeError, match="requires an active tenant"):
+            with db_mod.session_scope():
+                pytest.fail("session_scope should have raised before yielding")
+    finally:
         db_mod.reset_engine_for_tests()
 
 

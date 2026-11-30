@@ -98,6 +98,11 @@ param(
     [switch] $BringYourOwnDb,
 
     [string] $ExistingDbSecretArn,
+    # M-2 (2026-11-30): separate ARN for praj_migrator credentials used
+    # by Alembic migrations ONLY. Fetched by THIS SCRIPT (never by the
+    # Lambda role) and passed inline to the migrate invoke event. Must
+    # be distinct from ExistingDbSecretArn.
+    [string] $MigrateDbSecretArn,
     [string] $ExistingDbClusterEndpoint,
     [string] $ExistingDbSecurityGroupId,
     [string] $ExistingDbName = 'praj_staging',
@@ -142,6 +147,13 @@ param(
     # -ImageTag <commit-sha>, deploy.ps1 only verifies the image exists
     # in ECR and then proceeds to CFN. No Docker daemon required.
     [switch] $SkipPackage,
+    # DeployH-3 (2026-11-29) — pre-existing S3 bucket for staging large
+    # CloudFormation templates. Required when infra/cloudformation/main.yaml
+    # exceeds the 51,200-byte inline limit (CFN hard cap for
+    # --template-body file://). deploy.ps1 does NOT create this bucket —
+    # it uploads to a bucket the operator has already provisioned. See
+    # RUNBOOK Stage 1.1 for the one-time bootstrap commands.
+    [string] $ArtifactBucket,
     # Belt-and-suspenders for destroy-logical-db against a mis-pointed
     # cluster endpoint. Required IN ADDITION to the regex check below.
     [switch] $IAmSureThisIsNotProd
@@ -230,24 +242,101 @@ function Invoke-Aws {
 
     $psi = New-Object System.Diagnostics.ProcessStartInfo
     $psi.FileName = 'aws'
+    # Quoting rule — Windows CRT CommandLineToArgvW escape, full rules.
+    # Previous attempts only quoted whitespace/"; that let JMESPath
+    # expressions slip through (observed: "Bad JMESPath expression:
+    # Unclosed delimiter" on `--query Regions[?RegionName==\`us-east-1\`]`).
+    # The architectural fix for the JMESPath failure was to stop using
+    # --query for complex expressions (see Preflight region check + Apply
+    # outputs — both now use --output json + PS-side extraction). This
+    # quoting routine is the belt-and-suspenders for everything else.
+    # Escape rules per Microsoft "Parsing C++ command-line arguments":
+    #   * 2n backslashes + "       → 2n backslashes + "   (close quote)
+    #   * 2n+1 backslashes + "     → 2n backslashes + \"  (literal ")
+    #   * Backslashes not before " → literal
+    # Safe set [A-Za-z0-9_\-\.\/:=,] stays unquoted so CFN
+    # ParameterKey=K,ParameterValue=V pairs round-trip without mangling.
     $quoted = $Arguments | ForEach-Object {
-        if ($_ -match '[\s"]') { '"' + ($_ -replace '"','""') + '"' } else { $_ }
+        if ($null -eq $_ -or $_ -eq '') {
+            '""'
+        } elseif ($_ -match '[^A-Za-z0-9_\-\.\/:=,]') {
+            $sb = New-Object System.Text.StringBuilder
+            [void]$sb.Append('"')
+            $i = 0
+            $n = $_.Length
+            while ($i -lt $n) {
+                $slashes = 0
+                while ($i -lt $n -and $_[$i] -eq '\') { $slashes++; $i++ }
+                if ($i -eq $n) {
+                    [void]$sb.Append([string]'\' * ($slashes * 2))
+                } elseif ($_[$i] -eq '"') {
+                    [void]$sb.Append([string]'\' * ($slashes * 2 + 1))
+                    [void]$sb.Append('"')
+                    $i++
+                } else {
+                    [void]$sb.Append([string]'\' * $slashes)
+                    [void]$sb.Append($_[$i])
+                    $i++
+                }
+            }
+            [void]$sb.Append('"')
+            $sb.ToString()
+        } else {
+            $_
+        }
     }
     $psi.Arguments = ($quoted -join ' ')
     $psi.RedirectStandardOutput = $true
     $psi.RedirectStandardError  = $true
+    # DeployH-4 (2026-11-29): force UTF-8 on both pipes. AWS CLI emits
+    # UTF-8 JSON; PS 5.1's default pipe decoder is the OEM codepage
+    # (e.g. CP437 on en-US) which mangles multibyte sequences and
+    # breaks downstream ConvertFrom-Json on any payload with non-ASCII.
+    $psi.StandardOutputEncoding = [System.Text.Encoding]::UTF8
+    $psi.StandardErrorEncoding  = [System.Text.Encoding]::UTF8
     $psi.UseShellExecute = $false
     $psi.CreateNoWindow  = $true
+    # DeployH-4: disable the AWS CLI v2 pager unconditionally. Some
+    # versions still invoke more.com even on redirected stdout when
+    # the parent env has a PAGER value; that blocks waiting for input
+    # and causes the 120s timeout. Also pin retry mode so adaptive
+    # back-off doesn't silently extend plan/apply runs.
+    $psi.EnvironmentVariables['AWS_PAGER'] = ''
+    if (-not $psi.EnvironmentVariables.ContainsKey('AWS_MAX_ATTEMPTS')) {
+        $psi.EnvironmentVariables['AWS_MAX_ATTEMPTS'] = '3'
+    }
+    if (-not $psi.EnvironmentVariables.ContainsKey('AWS_RETRY_MODE')) {
+        $psi.EnvironmentVariables['AWS_RETRY_MODE'] = 'standard'
+    }
 
-    $proc = [System.Diagnostics.Process]::Start($psi)
+    # DeployH-4 root cause of the 120s timeout on validate-template with
+    # an S3 template URL: this routine previously called WaitForExit()
+    # BEFORE ReadToEnd(). When the child writes enough to fill either
+    # pipe buffer (~4 KB on Windows) and we haven't started reading,
+    # the child blocks on WriteFile and we deadlock until the timeout
+    # kills it. validate-template's JSON response for a 72 KB template
+    # easily exceeds the buffer. Fix: start async readers FIRST so the
+    # pipes drain in parallel while WaitForExit blocks.
+    $proc = New-Object System.Diagnostics.Process
+    $proc.StartInfo = $psi
+    [void]$proc.Start()
+    $stdoutTask = $proc.StandardOutput.ReadToEndAsync()
+    $stderrTask = $proc.StandardError.ReadToEndAsync()
     $completed = $proc.WaitForExit($TimeoutSec * 1000)
     if (-not $completed) {
         try { $proc.Kill() } catch {}
+        # Try to capture whatever the CLI managed to emit before SIGKILL.
+        [void]$stdoutTask.Wait(1000)
+        [void]$stderrTask.Wait(1000)
         Write-Log "aws call timed out after $TimeoutSec s" 'ERROR'
         throw "aws call timed out: $cmdLine"
     }
-    $stdout = $proc.StandardOutput.ReadToEnd()
-    $stderr = $proc.StandardError.ReadToEnd()
+    # Process exited cleanly; the pipes are closed, so the reader
+    # tasks complete immediately.
+    $stdoutTask.Wait()
+    $stderrTask.Wait()
+    $stdout = $stdoutTask.Result
+    $stderr = $stderrTask.Result
     $exit   = $proc.ExitCode
 
     if ($exit -ne 0 -and -not $AllowNonZero) {
@@ -291,11 +380,16 @@ function Invoke-Preflight {
 
     $tools = @{
         aws        = 'aws'
-        docker     = 'docker'
         python     = './.venv/Scripts/python.exe'
         alembic    = './.venv/Scripts/alembic.exe'
         pytest     = './.venv/Scripts/pytest.exe'
         cfnlint    = './.venv/Scripts/cfn-lint.exe'
+    }
+    # docker is required only when Invoke-Package runs locally. With
+    # -SkipPackage the image is pulled from ECR by CFN at deploy time;
+    # the operator laptop never needs a Docker daemon.
+    if (-not $SkipPackage) {
+        $tools['docker'] = 'docker'
     }
     foreach ($name in $tools.Keys) {
         $path = $tools[$name]
@@ -323,15 +417,71 @@ function Invoke-Preflight {
     }
     Write-Log "Preflight: STS caller account matches ($AccountId)" 'INFO'
 
-    # Region reachability
-    [void](Invoke-Aws -Arguments @('ec2','describe-regions','--region',$Region,'--query','Regions[?RegionName==`'+ $Region +'`]','--output','text'))
+    # Region reachability — using --region-names so the response is
+    # scoped to exactly our target region. We then validate the JSON in
+    # PowerShell, avoiding any `--query` JMESPath string (which under
+    # Windows PowerShell 5.1 + aws.cmd can be mangled by cmd.exe's
+    # argument parser; see 2026-11-29 Project Book Ch.8 entry).
+    $drRes = Invoke-Aws -Arguments @('ec2','describe-regions','--region',$Region,'--region-names',$Region,'--output','json')
+    try {
+        $drObj = $drRes.Stdout | ConvertFrom-Json -ErrorAction Stop
+    } catch {
+        throw "Preflight: region $Region describe-regions returned non-JSON payload"
+    }
+    if (-not $drObj.Regions -or @($drObj.Regions).Count -eq 0 -or $drObj.Regions[0].RegionName -ne $Region) {
+        throw "Preflight: region $Region not reachable or not resolvable for this account"
+    }
     Write-Log "Preflight: region $Region responsive" 'INFO'
 
-    # Template exists + validate-template + cfn-lint
+    # Template exists + validate-template + cfn-lint. DeployH-3: for
+    # templates over the 51,200-byte CFN inline cap, the body must be
+    # uploaded to S3 and referenced via --template-url. We compute size
+    # once here and decide the URL vs inline strategy, caching the URL
+    # into $script:TemplateUrl for Invoke-Plan to reuse.
     if (-not (Test-Path $TemplatePath)) {
         throw "Preflight: template not found at $TemplatePath"
     }
-    [void](Invoke-Aws -Arguments @('cloudformation','validate-template','--template-body',"file://$TemplatePath",'--region',$Region))
+    $tmplBytes = (Get-Item $TemplatePath).Length
+    $script:TemplateUrl = $null
+    $CfnInlineLimit = 51200
+    if ($tmplBytes -gt $CfnInlineLimit) {
+        if ([string]::IsNullOrEmpty($ArtifactBucket)) {
+            Write-Host ""
+            Write-Host "Template is $tmplBytes bytes, over the $CfnInlineLimit-byte CFN inline limit."
+            Write-Host "Pass -ArtifactBucket <bucket-name> and ensure the bucket exists."
+            Write-Host "One-time bootstrap (operator-run, see RUNBOOK Stage 1.1):"
+            Write-Host "  aws s3api create-bucket --bucket praj-$Env-artifacts-$AccountId --region $Region $(if ($Region -ne 'us-east-1') { "--create-bucket-configuration LocationConstraint=$Region" })"
+            Write-Host "  aws s3api put-public-access-block --bucket praj-$Env-artifacts-$AccountId --public-access-block-configuration BlockPublicAcls=true,IgnorePublicAcls=true,BlockPublicPolicy=true,RestrictPublicBuckets=true"
+            Write-Host "  aws s3api put-bucket-encryption --bucket praj-$Env-artifacts-$AccountId --server-side-encryption-configuration '{\`"Rules\`":[{\`"ApplyServerSideEncryptionByDefault\`":{\`"SSEAlgorithm\`":\`"AES256\`"}}]}'"
+            Write-Host "  aws s3api put-bucket-versioning --bucket praj-$Env-artifacts-$AccountId --versioning-configuration Status=Enabled"
+            Write-Host "  aws s3api put-bucket-lifecycle-configuration --bucket praj-$Env-artifacts-$AccountId --lifecycle-configuration file://scripts/deploy/artifact-bucket-lifecycle.json"
+            Write-Host ""
+            throw "Preflight: template exceeds inline limit; -ArtifactBucket required."
+        }
+        # Verify the bucket exists AND is in the correct region (CFN
+        # requires the template URL's bucket to be in the stack's region).
+        $hb = Invoke-Aws -Arguments @('s3api','get-bucket-location','--bucket',$ArtifactBucket,'--output','json') -AllowNonZero
+        if ($hb.ExitCode -ne 0) {
+            throw "Preflight: artifact bucket '$ArtifactBucket' not reachable ($($hb.Stderr.Trim()))"
+        }
+        $loc = ($hb.Stdout | ConvertFrom-Json).LocationConstraint
+        # us-east-1 reports as null/empty; normalise.
+        if ([string]::IsNullOrEmpty($loc)) { $loc = 'us-east-1' }
+        if ($loc -ne $Region) {
+            throw "Preflight: artifact bucket '$ArtifactBucket' is in region '$loc', stack region is '$Region'. CFN template-url must be same-region."
+        }
+        Write-Log "Preflight: artifact bucket '$ArtifactBucket' OK (region=$loc, template=$tmplBytes bytes)" 'INFO'
+        $script:TemplateUrl = Publish-TemplateToS3 -Bucket $ArtifactBucket -Path $TemplatePath
+    } else {
+        Write-Log "Preflight: template fits inline (${tmplBytes}B <= ${CfnInlineLimit}B)" 'INFO'
+    }
+
+    # validate-template — URL form if uploaded, else inline.
+    if ($script:TemplateUrl) {
+        [void](Invoke-Aws -Arguments @('cloudformation','validate-template','--template-url',$script:TemplateUrl,'--region',$Region))
+    } else {
+        [void](Invoke-Aws -Arguments @('cloudformation','validate-template','--template-body',"file://$TemplatePath",'--region',$Region))
+    }
     Write-Log "Preflight: validate-template OK" 'INFO'
 
     $lintCmd = './.venv/Scripts/cfn-lint.exe'
@@ -378,6 +528,92 @@ function Resolve-Parameters {
                 }
             }
         }
+
+        # DeployH-5 (2026-11-29) — refuse to proceed if any required
+        # placeholder is still unfilled OR fails its shape check. The
+        # audit runs OFFLINE (no AWS calls) so misconfiguration is caught
+        # before any API request is made. See Project Book Ch.8 for the
+        # console-navigation doc that lists where to find each value.
+        $failures = @()
+        $placeholderPattern = '(?i)^\s*(<\s*fill[\s_-]*in\s*>|<\s*replace[\s_-]*me\s*>|<\s*todo\s*>|<\s*changeme\s*>|xxx+|__\s*fill\s*__|\$\{fill-in\})\s*$'
+
+        # Resolve the effective value for a param (CLI override > params
+        # file > nothing). We read the JSON directly for params-file
+        # values rather than relying on Set-Variable above, because
+        # CLI-typed params with [ValidatePattern]/[ValidateSet] silently
+        # throw on placeholder strings and the loop would swallow the
+        # value — the gate then reads empty instead of "<fill-in>".
+        function Get-ParamValue { param([string]$Name)
+            if ($PSBoundParameters.ContainsKey($Name)) { return $PSBoundParameters[$Name] }
+            $p = $pj.PSObject.Properties | Where-Object { $_.Name -eq $Name } | Select-Object -First 1
+            if ($p) { return $p.Value }
+            try { return (Get-Variable -Name $Name -Scope 1 -ErrorAction Stop).Value } catch { return $null }
+        }
+
+        $requiredAlways = @(
+            @{ Name='AccountId';         Pattern='^[0-9]{12}$';
+               Hint='12-digit AWS account ID. Console: top-right account menu -> Account -> AccountID. CLI: aws sts get-caller-identity --query Account --output text' }
+            @{ Name='PrivateSubnetIds';  Pattern='^subnet-[0-9a-f]{8,}(,subnet-[0-9a-f]{8,})+$';
+               Hint='Comma-separated list of >= 2 private subnet IDs in different AZs. Console: VPC -> Subnets -> filter by your VPC + "private" tag -> copy Subnet ID column. Lambda VPC attachment needs multi-AZ for ENI resilience.' }
+        )
+        $requiredBYO = @(
+            @{ Name='ExistingDbClusterEndpoint'; Pattern='^[A-Za-z0-9.\-]+\.rds\.amazonaws\.com$';
+               Hint='Private RDS writer endpoint hostname (NOT the reader). Console: RDS -> Databases -> <cluster> -> Connectivity & security -> Endpoint column, Type=Writer. Format: <cluster-id>.cluster-<rand>.<region>.rds.amazonaws.com' }
+            @{ Name='ExistingDbSecretArn'; Pattern='^arn:aws:secretsmanager:[a-z0-9-]+:[0-9]{12}:secret:[A-Za-z0-9/_+=.@-]+$';
+               Hint='Secrets Manager ARN for the praj_app RUNTIME secret (NOT master, NOT migrator). Console: Secrets Manager -> praj/staging/praj-app -> Secret ARN.' }
+            @{ Name='MigrateDbSecretArn'; Pattern='^arn:aws:secretsmanager:[a-z0-9-]+:[0-9]{12}:secret:[A-Za-z0-9/_+=.@-]+$';
+               Hint='M-2 (2026-11-30): Secrets Manager ARN for the praj_migrator role used by Alembic migrations. Console: Secrets Manager -> praj/staging/db-migrator -> Secret ARN. MUST be distinct from ExistingDbSecretArn.' }
+            @{ Name='ExistingDbSecurityGroupId'; Pattern='^sg-[0-9a-f]{8,}$';
+               Hint='Security group attached to the RDS cluster. Console: RDS -> Databases -> <cluster> -> Connectivity & security -> VPC security groups -> click the sg-xxx. The stack will add an ingress rule from the Lambda SG to this SG for port 5432 (printed as the DbIngressFromLambdaSg output).' }
+            @{ Name='ExistingDbName'; Pattern='^[A-Za-z_][A-Za-z0-9_]{0,62}$';
+               Hint='Postgres database name (NOT the cluster identifier). Console: RDS -> Databases -> <cluster> -> Configuration -> Database name. Default from this template: praj_staging. If absent, run scripts/db/bootstrap-staging.sql once against the cluster.' }
+            @{ Name='ExistingDbPort'; Pattern='^[0-9]{2,5}$';
+               Hint='Postgres listener port. Console: RDS -> Databases -> <cluster> -> Connectivity & security -> Port. Default 5432. Numeric only.' }
+        )
+        $optionalChecks = @(
+            @{ Name='BedrockRegion'; Pattern='^[a-z]{2}-[a-z]+-[0-9]$';
+               Hint='Region where Bedrock models are available. Console: Bedrock -> Model access -> top-right region switcher. Must match one of the Bedrock-enabled regions (us-east-1, us-west-2, etc.).' }
+            @{ Name='BedrockModelId'; Pattern='^[A-Za-z0-9.\-]+:[0-9]+$|^[A-Za-z0-9.\-]+$|^arn:aws:bedrock:';
+               Hint='Bedrock model identifier. Console: Bedrock -> Model catalog -> click the model -> API request example shows the model id. Current default: anthropic.claude-3-haiku-20240307-v1:0. Access must be approved under Bedrock -> Model access.' }
+            @{ Name='Region'; Pattern='^[a-z]{2}-[a-z]+-[0-9]$';
+               Hint='AWS region where the stack will be deployed. us-east-1 default. Must match the region where the artifact bucket, ECR repo, and RDS cluster live.' }
+            @{ Name='CreateVpcEndpoints'; Pattern='^(true|false)$';
+               Hint='Whether to create the 4 Interface VPC Endpoints + S3 Gateway Endpoint in the stack. true keeps Lambda->AWS traffic inside the VPC (no NAT GW egress cost); set false only if you already have equivalent endpoints shared with the VPC.' }
+        )
+
+        $required = $requiredAlways
+        $byo = Get-ParamValue -Name 'BringYourOwnDb'
+        if ($byo -eq $true -or $byo -eq 'true') {
+            $required = $required + $requiredBYO
+        }
+        $all = $required + $optionalChecks
+
+        foreach ($entry in $all) {
+            $val = Get-ParamValue -Name $entry.Name
+            if ($null -eq $val -or $val -eq '') {
+                $failures += "  - $($entry.Name): empty. $($entry.Hint)"
+                continue
+            }
+            $sval = [string]$val
+            if ($sval -match $placeholderPattern) {
+                $failures += "  - $($entry.Name) = $sval : unresolved placeholder. $($entry.Hint)"
+                continue
+            }
+            if ($entry.Pattern -and -not ($sval -match $entry.Pattern)) {
+                $failures += "  - $($entry.Name) = $sval : format mismatch (expected /$($entry.Pattern)/). $($entry.Hint)"
+                continue
+            }
+        }
+
+        if ($failures.Count -gt 0) {
+            Write-Host ""
+            Write-Host "Preflight (offline): one or more parameters still need to be filled." -ForegroundColor Red
+            foreach ($f in $failures) { Write-Host $f -ForegroundColor Red }
+            Write-Host ""
+            Write-Host "Edit $ParamsPath and re-run. No AWS calls were made." -ForegroundColor Red
+            throw "Params file has $($failures.Count) unresolved placeholder(s) or format mismatch(es)."
+        }
+        Write-Log "Params: validated $($all.Count) key(s), no placeholders or format mismatches" 'INFO'
     }
 
     if (-not $script:ImageTag -and -not $ImageTag) {
@@ -405,7 +641,7 @@ function Assert-EcrImageExists {
         [Parameter(Mandatory)][string] $Tag
     )
     $repoName = ($Repo -split '/')[-1]
-    Write-Log "ECR pre-check: describe-images $repoName:$Tag" 'INFO'
+    Write-Log "ECR pre-check: describe-images ${repoName}:$Tag" 'INFO'
     $probe = Invoke-Aws -Arguments @(
         'ecr','describe-images',
         '--repository-name', $repoName,
@@ -418,6 +654,55 @@ function Assert-EcrImageExists {
     }
     Write-Log "ECR pre-check: ok (${repoName}:${Tag} present)" 'INFO'
 }
+
+# -------------------------------------------------------------------
+# DeployH-3 (2026-11-29) — upload the CFN template to an operator-owned
+# S3 artifact bucket and return the regional https:// URL for
+# --template-url. CFN rejects templates >51,200 bytes via
+# --template-body; --template-url supports up to 1 MiB. The S3 key
+# includes the content SHA256 so re-runs on the same template reuse the
+# same object, and a plan/apply pair in the same session always sees the
+# same bytes. The operator's deploy role must have
+# s3:PutObject/s3:GetObject on this bucket; CFN needs s3:GetObject too
+# (template-url fetch is done by the CFN service-linked role, which
+# resolves bucket policy — see RUNBOOK Stage 1.1 for the policy snippet).
+# -------------------------------------------------------------------
+function Publish-TemplateToS3 {
+    param(
+        [Parameter(Mandatory)][string] $Bucket,
+        [Parameter(Mandatory)][string] $Path
+    )
+    $sha = (Get-FileHash -Path $Path -Algorithm SHA256).Hash.ToLower()
+    $key = "templates/main-${sha}.yaml"
+    Write-Log "Template upload: s3://${Bucket}/${key}" 'INFO'
+    # Upload via `aws s3api put-object` so the response is machine-parseable.
+    # SSE-S3 is enforced here even if the bucket default policy misses it.
+    $put = Invoke-Aws -Arguments @(
+        's3api','put-object',
+        '--bucket', $Bucket,
+        '--key', $key,
+        '--body', $Path,
+        '--content-type', 'application/x-yaml',
+        '--server-side-encryption', 'AES256',
+        '--region', $Region,
+        '--output', 'json'
+    )
+    if ($put.ExitCode -ne 0) {
+        throw "Template upload failed: $($put.Stderr.Trim())"
+    }
+    $url = "https://${Bucket}.s3.${Region}.amazonaws.com/${key}"
+    Write-Log "Template upload: OK ($url)" 'INFO'
+    return $url
+}
+
+# -------------------------------------------------------------------
+# Phase 3 pre-check -- verify a CI-pushed image exists in ECR. Used when
+# -SkipPackage is set. Fails fast if the operator's -ImageTag was not
+# actually published by the GitHub Actions docker-build job (wrong SHA,
+# push failure, repo rename).
+# -------------------------------------------------------------------
+# Note: this function lives above Invoke-Package; Assert-EcrImageExists
+# is defined further below. Keep both in the Phase-3 block for grouping.
 
 # -------------------------------------------------------------------
 # Phase 3 -- Package app (docker build + push). Plan: print only. Apply: run.
@@ -481,6 +766,12 @@ function Get-ParameterOverrides {
     if ($BringYourOwnDb) {
         $kv += "ExistingDbClusterEndpoint=$ExistingDbClusterEndpoint"
         $kv += "ExistingDbSecretArn=$ExistingDbSecretArn"
+        # M-2 (2026-11-30): forward the migrate-credential ARN to CFN so
+        # the Rules block can assert it is non-empty and distinct from
+        # ExistingDbSecretArn. The AppFunction role does NOT grant
+        # GetSecretValue on this ARN -- see the inline comment in
+        # infra/cloudformation/main.yaml at AppFunction role.
+        $kv += "MigrateDbSecretArn=$MigrateDbSecretArn"
         $kv += "ExistingDbSecurityGroupId=$ExistingDbSecurityGroupId"
         $kv += "ExistingDbName=$ExistingDbName"
     }
@@ -535,11 +826,17 @@ function Invoke-Plan {
     }
 
     Write-Log "Plan: creating ${changeSetType} change set $changeSetName (stack exists=$($state.Exists))" 'INFO'
+    # DeployH-3: use the S3-uploaded URL if the preflight decided the
+    # template was over the inline limit; fall back to inline otherwise.
+    if ($script:TemplateUrl) {
+        $tmplArgs = @('--template-url', $script:TemplateUrl)
+    } else {
+        $tmplArgs = @('--template-body', "file://$TemplatePath")
+    }
     $args = @('cloudformation','create-change-set',
               '--stack-name', $StackName,
               '--change-set-name', $changeSetName,
-              '--change-set-type', $changeSetType,
-              '--template-body', "file://$TemplatePath",
+              '--change-set-type', $changeSetType) + $tmplArgs + @(
               '--capabilities','CAPABILITY_IAM','CAPABILITY_NAMED_IAM',
               '--region', $Region,
               '--parameters') + $paramPairs
@@ -662,8 +959,20 @@ function Invoke-Apply {
         throw "Apply: $waitCmd failed"
     }
 
-    $outs = Invoke-Aws -Arguments @('cloudformation','describe-stacks','--stack-name',$StackName,'--query','Stacks[0].Outputs','--region',$Region,'--output','json')
-    $outs.Stdout | Out-File -FilePath $script:OutputsFile -Encoding UTF8
+    # Capture stack outputs — avoid JMESPath (see Preflight note) and
+    # extract Stacks[0].Outputs in PowerShell. Downstream code reads
+    # $script:OutputsFile as a JSON array of Output objects.
+    $dsRes = Invoke-Aws -Arguments @('cloudformation','describe-stacks','--stack-name',$StackName,'--region',$Region,'--output','json')
+    try {
+        $dsObj = $dsRes.Stdout | ConvertFrom-Json -ErrorAction Stop
+    } catch {
+        throw "Apply: describe-stacks returned non-JSON payload"
+    }
+    if (-not $dsObj.Stacks -or @($dsObj.Stacks).Count -eq 0) {
+        throw "Apply: describe-stacks returned no stacks for $StackName"
+    }
+    $outputsArr = @($dsObj.Stacks[0].Outputs)
+    ($outputsArr | ConvertTo-Json -Depth 20) | Out-File -FilePath $script:OutputsFile -Encoding UTF8
     Write-Log "Apply: outputs written to $($script:OutputsFile)" 'INFO'
 
     # B1: Lambda + alias safety.
@@ -749,22 +1058,46 @@ function Invoke-Migrations {
         $migArn = ($outputs | Where-Object { $_.OutputKey -eq 'MigrateTokenSecretArn' }).OutputValue
         if ([string]::IsNullOrEmpty($migArn)) { throw "Migrations: MigrateTokenSecretArn missing from outputs (stack out of date?)" }
 
-        # Fetch the migrate token from Secrets Manager and embed it into
-        # the payload. The token is scrubbed from log output by
-        # Redact-ArnForLog's "auth_token" rule.
+        # M-2 (2026-11-30): fetch BOTH secrets under the operator's AWS
+        # identity -- (1) the HMAC migrate token (auth gate for the
+        # action) and (2) the praj_migrator DB credentials (passed
+        # inline as event.db_credentials). The AppFunction Lambda role
+        # has NO GetSecretValue grant on MigrateDbSecretArn; migration
+        # credentials reach the Lambda only through this payload.
+        if ([string]::IsNullOrEmpty($MigrateDbSecretArn)) {
+            throw "Migrations: -MigrateDbSecretArn must be set (M-2 runtime/migrate separation)."
+        }
         $respFile = Join-Path (Get-Location) '.deploy/migrate-response.json'
         $inv = $null
         $tokRes = Invoke-Aws -Arguments @('secretsmanager','get-secret-value','--secret-id',$migArn,'--region',$Region,'--query','SecretString','--output','text')
+        $dbRes  = Invoke-Aws -Arguments @('secretsmanager','get-secret-value','--secret-id',$MigrateDbSecretArn,'--region',$Region,'--query','SecretString','--output','text')
         try {
             $tokJson = $tokRes.Stdout | ConvertFrom-Json
             $migToken = $tokJson.migrate_token
             if ([string]::IsNullOrEmpty($migToken)) { throw "Migrations: migrate_token key missing from secret" }
 
-            # Invoke the UNQUALIFIED function ARN, not :live. The handler
-            # refuses migrate events that arrive via :live (API-Gateway-
-            # reachable alias) as belt-and-suspenders against mis-routing.
-            Write-Log "Migrations: invoking $fnName (action=migrate, unqualified)" 'INFO'
-            $payloadObj = @{ action = 'migrate'; auth_token = $migToken }
+            $dbJson = $dbRes.Stdout | ConvertFrom-Json
+            foreach ($k in 'username','password','host','port','dbname') {
+                if ([string]::IsNullOrEmpty([string]$dbJson.$k)) {
+                    throw "Migrations: migrate secret missing required key '$k'"
+                }
+            }
+            # Refuse if the migrate secret's username accidentally
+            # matches the master convention -- defence-in-depth against
+            # an operator wiring MigrateDbSecretArn at the master secret.
+            if ($dbJson.username -match '(?i)(^master$|^postgres$|^admin$|_master$)') {
+                throw "Migrations: migrate secret username '$($dbJson.username)' looks like master. Point MigrateDbSecretArn at the praj_migrator secret, not master."
+            }
+
+            Write-Log "Migrations: invoking $fnName (action=migrate, unqualified; db_credentials inline from MigrateDbSecretArn)" 'INFO'
+            $dbCreds = @{
+                username = $dbJson.username
+                password = $dbJson.password
+                host     = $dbJson.host
+                port     = [int]$dbJson.port
+                dbname   = $dbJson.dbname
+            }
+            $payloadObj = @{ action = 'migrate'; auth_token = $migToken; db_credentials = $dbCreds }
             $payload = ($payloadObj | ConvertTo-Json -Compress)
             $inv = Invoke-Aws -Arguments @('lambda','invoke',
                 '--function-name', $fnName,
@@ -774,12 +1107,10 @@ function Invoke-Migrations {
                 '--output', 'json',
                 $respFile) -TimeoutSec 900 -AllowNonZero
         } finally {
-            # Scrub the plaintext token from process memory promptly.
-            $migToken = $null
-            $tokJson = $null
-            $tokRes = $null
-            $payload = $null
-            $payloadObj = $null
+            # Scrub plaintext from process memory promptly.
+            $migToken = $null; $tokJson = $null; $tokRes = $null
+            $dbJson = $null;   $dbRes  = $null;  $dbCreds = $null
+            $payload = $null;  $payloadObj = $null
         }
 
         if ($inv.ExitCode -ne 0) {
