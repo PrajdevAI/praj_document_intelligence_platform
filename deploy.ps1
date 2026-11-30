@@ -95,6 +95,15 @@ param(
 
     [string] $ParamsPath,
 
+    # DeployH-6 (2026-11-30): CFN template declares VpcId (Type
+    # AWS::EC2::VPC::Id, no default) and DbSecretArn (Type String, no
+    # default). Both must be supplied in the create-change-set call,
+    # even in BYO-RDS mode where DbSecretArn is only referenced inside
+    # !If [CreateDbCluster, ...] branches. VpcId is populated from the
+    # params file; DbSecretArn is emitted empty by Get-ParameterOverrides
+    # and never used at runtime.
+    [string] $VpcId,
+
     [switch] $BringYourOwnDb,
 
     [string] $ExistingDbSecretArn,
@@ -553,6 +562,8 @@ function Resolve-Parameters {
         $requiredAlways = @(
             @{ Name='AccountId';         Pattern='^[0-9]{12}$';
                Hint='12-digit AWS account ID. Console: top-right account menu -> Account -> AccountID. CLI: aws sts get-caller-identity --query Account --output text' }
+            @{ Name='VpcId';             Pattern='^vpc-[0-9a-f]{8,}$';
+               Hint='VPC id hosting the RDS cluster + Lambda ENIs. Console: VPC -> Your VPCs. CLI: pull from the RDS instance -- aws rds describe-db-instances --query "DBInstances[?Endpoint.Address==''<endpoint>''].DBSubnetGroup.VpcId" --output text. Required because the CFN template declares VpcId with no default (DeployH-6).' }
             @{ Name='PrivateSubnetIds';  Pattern='^subnet-[0-9a-f]{8,}(,subnet-[0-9a-f]{8,})+$';
                Hint='Comma-separated list of >= 2 private subnet IDs in different AZs. Console: VPC -> Subnets -> filter by your VPC + "private" tag -> copy Subnet ID column. Lambda VPC attachment needs multi-AZ for ENI resilience.' }
         )
@@ -752,7 +763,8 @@ function Invoke-Package {
 # Phase 4 -- CFN change-set preview (plan)
 # -------------------------------------------------------------------
 function Get-ParameterOverrides {
-    # Build "Key=Value" pairs the CLI accepts.
+    # Build "Key=Value" pairs the CLI accepts. (Serialised to JSON by
+    # Invoke-Plan via DeployH-5; see .deploy/last-cfn-params.json.)
     $imageUri = "$($script:EcrRepo):$($script:ImageTag)"
     $kv = @(
         "Env=$Env",
@@ -760,6 +772,15 @@ function Get-ParameterOverrides {
         "CreateVpcEndpoints=$CreateVpcEndpoints",
         "ImageUri=$imageUri"
     )
+    # DeployH-6 (2026-11-30): VpcId + DbSecretArn are template parameters
+    # with no default, so CFN rejects create-change-set with
+    # "Parameters: [VpcId, DbSecretArn] must have values" unless we
+    # emit them. DbSecretArn is only referenced inside !If
+    # [CreateDbCluster, ...] branches -- emit empty in BYO-RDS mode.
+    if (-not [string]::IsNullOrEmpty($VpcId)) {
+        $kv += "VpcId=$VpcId"
+    }
+    $kv += "DbSecretArn="
     if (-not [string]::IsNullOrEmpty($PrivateSubnetIds)) {
         $kv += "PrivateSubnetIds=$PrivateSubnetIds"
     }

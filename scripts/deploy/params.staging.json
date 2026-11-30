@@ -4,6 +4,7 @@
   "Region": "us-east-1",
   "AccountId": "<fill-in>",
   "CreateVpcEndpoints": "true",
+  "VpcId": "<fill-in>",
   "PrivateSubnetIds": "<fill-in>",
   "BringYourOwnDb": "true",
   "ExistingDbClusterEndpoint": "<fill-in>",
