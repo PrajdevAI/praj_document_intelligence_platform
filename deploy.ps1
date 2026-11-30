@@ -329,7 +329,7 @@ function Invoke-Aws {
         [void]$stdoutTask.Wait(1000)
         [void]$stderrTask.Wait(1000)
         Write-Log "aws call timed out after $TimeoutSec s" 'ERROR'
-        throw "aws call timed out: $cmdLine"
+        throw "aws call timed out: $(Redact-ArnForLog $cmdLine)"
     }
     # Process exited cleanly; the pipes are closed, so the reader
     # tasks complete immediately.
@@ -341,7 +341,7 @@ function Invoke-Aws {
 
     if ($exit -ne 0 -and -not $AllowNonZero) {
         Write-Log "aws exit=$exit stderr=$(Redact-ArnForLog $stderr)" 'ERROR'
-        throw "aws call failed: $cmdLine`n$stderr"
+        throw "aws call failed: $(Redact-ArnForLog $cmdLine)`n$(Redact-ArnForLog $stderr)"
     }
 
     return [pscustomobject]@{
@@ -364,7 +364,7 @@ function Assert-SecretShape {
     $required = @('username','host','port','dbname')
     foreach ($k in $required) {
         if (-not ($secret.PSObject.Properties.Name -contains $k)) {
-            throw "Secret $SecretArn is missing required key '$k' (shape check)."
+            throw "Secret $(Redact-ArnForLog $SecretArn) is missing required key '$k' (shape check)."
         }
     }
     $keys = ($secret.PSObject.Properties.Name) -join ', '
@@ -815,17 +815,36 @@ function Invoke-Plan {
     $changeSetName = "praj-$Env-cs-" + (Get-Date -Format 'yyyyMMddHHmmss')
     $overrides = Get-ParameterOverrides
 
-    # aws cloudformation create-change-set accepts parameters as
-    # ParameterKey=..,ParameterValue=.. pairs, not Key=Value. Build both.
-    $paramPairs = @()
-    foreach ($kv in $overrides) {
+    # DeployH-5 (2026-11-30): AWS CLI shorthand "ParameterKey=K,ParameterValue=V"
+    # treats a comma inside V as a struct separator -- so PrivateSubnetIds=
+    # subnet-a,subnet-b parses as {ParameterKey=PrivateSubnetIds,
+    # ParameterValue=subnet-a, "subnet-b"} and raises "Invalid type for
+    # Parameters[n].ParameterValue". Fix: serialise parameters as a JSON
+    # array (file://<path>) instead of shorthand pairs. CloudFormation
+    # CommaDelimitedList parameters accept a plain comma-separated string
+    # inside the JSON value field -- the splitting is done server-side.
+    $paramObjects = foreach ($kv in $overrides) {
         $eq = $kv.IndexOf('=')
-        $k = $kv.Substring(0, $eq)
-        $v = $kv.Substring($eq + 1)
-        $paramPairs += "ParameterKey=$k,ParameterValue=$v"
+        [pscustomobject]@{
+            ParameterKey   = $kv.Substring(0, $eq)
+            ParameterValue = $kv.Substring($eq + 1)
+        }
     }
+    # $overrides always has >=4 entries on this path (Env, BringYourOwnDb,
+    # CreateVpcEndpoints, ImageUri are unconditional), so PS 5.1's single-
+    # element array unwrap for ConvertTo-Json cannot fire here.
+    $paramsFile = Join-Path (Split-Path -Parent $script:ChangeSetFile) 'last-cfn-params.json'
+    $utf8NoBom  = New-Object System.Text.UTF8Encoding $false
+    # BOM must not be present: AWS CLI's shorthand parser calls json.load,
+    # which rejects UTF-8 BOM.
+    [System.IO.File]::WriteAllText(
+        $paramsFile,
+        (ConvertTo-Json -InputObject $paramObjects -Depth 5),
+        $utf8NoBom
+    )
 
     Write-Log "Plan: creating ${changeSetType} change set $changeSetName (stack exists=$($state.Exists))" 'INFO'
+    Write-Log "Plan: $($paramObjects.Count) parameter(s) written to $paramsFile" 'INFO'
     # DeployH-3: use the S3-uploaded URL if the preflight decided the
     # template was over the inline limit; fall back to inline otherwise.
     if ($script:TemplateUrl) {
@@ -839,7 +858,7 @@ function Invoke-Plan {
               '--change-set-type', $changeSetType) + $tmplArgs + @(
               '--capabilities','CAPABILITY_IAM','CAPABILITY_NAMED_IAM',
               '--region', $Region,
-              '--parameters') + $paramPairs
+              '--parameters', "file://$paramsFile")
 
     $r = Invoke-Aws -Arguments $args
     if (-not $r.Stdout) { throw "Plan: create-change-set returned no stdout" }
