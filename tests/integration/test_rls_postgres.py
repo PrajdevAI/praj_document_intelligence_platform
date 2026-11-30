@@ -224,9 +224,8 @@ def test_session_scope_refuses_without_tenant_on_postgres(migrated, monkeypatch)
     # Explicitly ensure the ContextVar is empty for this test.
     assert not _current_tenant.get()
     try:
-        with pytest.raises(RuntimeError, match="requires an active tenant"):
-            with db_mod.session_scope():
-                pytest.fail("session_scope should have raised before yielding")
+        with pytest.raises(RuntimeError, match="requires an active tenant"), db_mod.session_scope():
+            pytest.fail("session_scope should have raised before yielding")
     finally:
         db_mod.reset_engine_for_tests()
 
