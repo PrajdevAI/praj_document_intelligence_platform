@@ -1080,6 +1080,116 @@ function Invoke-Apply {
 }
 
 # -------------------------------------------------------------------
+# Phase 5.5 -- Network configuration (DeployH-10, 2026-11-30)
+#
+# CloudFormation completes with LambdaSecurityGroup in place but the
+# pre-existing RDS cluster (BYO-RDS) is in a separate SG the stack
+# does NOT manage. Likewise the S3 gateway endpoint is created with
+# RouteTableIds=[] (DeployH-9) because CFN cannot infer the private-
+# subnet route tables from PrivateSubnetIds alone. Both were previously
+# post-apply operator steps -- which is WRONG because Invoke-Migrations
+# runs immediately after Invoke-Apply and needs the RDS ingress to
+# reach the DB from the Lambda. The correct order is:
+#
+#   Invoke-Apply (CFN)
+#     -> Invoke-DbIngressAttach    (RDS SG ingress from LambdaSG)
+#     -> Invoke-S3EndpointAttach   (S3 gateway to route tables)
+#     -> Invoke-Migrations         (alembic upgrade head)
+#     -> Invoke-Smoke (separate -Action smoke by operator)
+#
+# Both steps are idempotent -- the duplicate-rule and already-
+# associated error codes are caught and treated as success.
+# -------------------------------------------------------------------
+
+function Invoke-DbIngressAttach {
+    if (-not $BringYourOwnDb) {
+        Write-Log "DbIngressAttach: skipped (BringYourOwnDb=false; stack manages Aurora SG)" 'INFO'
+        return
+    }
+    if (-not (Test-Path $script:OutputsFile)) {
+        throw "DbIngressAttach: $($script:OutputsFile) not found -- Invoke-Apply must run first."
+    }
+    $outputs = Get-Content $script:OutputsFile -Raw | ConvertFrom-Json
+    $lambdaSg = ($outputs | Where-Object { $_.OutputKey -eq 'LambdaSecurityGroupId' }).OutputValue
+    if ([string]::IsNullOrEmpty($lambdaSg)) {
+        throw "DbIngressAttach: LambdaSecurityGroupId missing from stack outputs"
+    }
+    if ([string]::IsNullOrEmpty($ExistingDbSecurityGroupId)) {
+        throw "DbIngressAttach: ExistingDbSecurityGroupId is empty (BYO-RDS requires it)"
+    }
+    $dbPort = if ([string]::IsNullOrEmpty($ExistingDbPort)) { "5432" } else { $ExistingDbPort }
+    Write-Log "DbIngressAttach: authorizing $lambdaSg -> $ExistingDbSecurityGroupId tcp/$dbPort" 'INFO'
+    $r = Invoke-Aws -Arguments @(
+        'ec2','authorize-security-group-ingress',
+        '--group-id', $ExistingDbSecurityGroupId,
+        '--protocol', 'tcp',
+        '--port', $dbPort,
+        '--source-group', $lambdaSg,
+        '--region', $Region
+    ) -AllowNonZero
+    if ($r.ExitCode -eq 0) {
+        Write-Log "DbIngressAttach: ingress added" 'INFO'
+    } elseif ($r.Stderr -match 'InvalidPermission\.Duplicate') {
+        Write-Log "DbIngressAttach: rule already exists -- idempotent no-op" 'INFO'
+    } else {
+        throw "DbIngressAttach: authorize-security-group-ingress failed: $(Redact-ArnForLog $r.Stderr)"
+    }
+}
+
+function Invoke-S3EndpointAttach {
+    if ($CreateVpcEndpoints -ne 'true') {
+        Write-Log "S3EndpointAttach: skipped (CreateVpcEndpoints=$CreateVpcEndpoints)" 'INFO'
+        return
+    }
+    if ([string]::IsNullOrEmpty($PrivateSubnetIds)) {
+        throw "S3EndpointAttach: PrivateSubnetIds is empty"
+    }
+    # Resolve VpcEndpointS3 physical id from the stack (not the outputs
+    # file -- it is not exported by the template).
+    $r1 = Invoke-Aws -Arguments @(
+        'cloudformation','describe-stack-resources',
+        '--stack-name', $StackName, '--region', $Region,
+        '--query', "StackResources[?LogicalResourceId=='VpcEndpointS3'].PhysicalResourceId",
+        '--output', 'text'
+    )
+    $vpceId = $r1.Stdout.Trim()
+    if ([string]::IsNullOrEmpty($vpceId)) {
+        throw "S3EndpointAttach: VpcEndpointS3 not found in stack resources"
+    }
+    # Look up the route tables associated with the operator-supplied
+    # PrivateSubnetIds. CFN cannot do this lookup without a custom
+    # resource; this is the inline equivalent of the
+    # S3EndpointRouteTableAttachCommand stack output (DeployH-9).
+    $r2 = Invoke-Aws -Arguments @(
+        'ec2','describe-route-tables',
+        '--filters', "Name=association.subnet-id,Values=$PrivateSubnetIds",
+        '--query', 'RouteTables[].RouteTableId',
+        '--output', 'text',
+        '--region', $Region
+    )
+    $rtbIds = @(($r2.Stdout -split '\s+') |
+                Where-Object { $_ -match '^rtb-' } |
+                Select-Object -Unique)
+    if ($rtbIds.Count -eq 0) {
+        throw "S3EndpointAttach: no route tables found for subnets [$PrivateSubnetIds]"
+    }
+    Write-Log "S3EndpointAttach: attaching $vpceId to [$($rtbIds -join ',')]" 'INFO'
+    $args = @(
+        'ec2','modify-vpc-endpoint',
+        '--vpc-endpoint-id', $vpceId,
+        '--add-route-table-ids'
+    ) + $rtbIds + @('--region', $Region)
+    $r3 = Invoke-Aws -Arguments $args -AllowNonZero
+    if ($r3.ExitCode -eq 0) {
+        Write-Log "S3EndpointAttach: attached" 'INFO'
+    } elseif ($r3.Stderr -match 'already associated|RouteAlreadyExists|DuplicateRouteTableAssociation') {
+        Write-Log "S3EndpointAttach: route table(s) already associated -- idempotent no-op" 'INFO'
+    } else {
+        throw "S3EndpointAttach: modify-vpc-endpoint failed: $(Redact-ArnForLog $r3.Stderr)"
+    }
+}
+
+# -------------------------------------------------------------------
 # Phase 6 -- DB migrations
 # -------------------------------------------------------------------
 function Invoke-Migrations {
@@ -1541,6 +1651,14 @@ try {
                 Invoke-Package -Mode 'apply'
             }
             Invoke-Apply
+            # DeployH-10 (2026-11-30): network config MUST run between
+            # Invoke-Apply and Invoke-Migrations. Without RDS SG ingress
+            # from LambdaSG, the migrate Lambda cannot reach the DB
+            # (connection timeout). Without the S3 gateway endpoint
+            # attached to private-subnet route tables, runtime Lambda
+            # S3 calls time out silently later. Both are idempotent.
+            Invoke-DbIngressAttach
+            Invoke-S3EndpointAttach
             Invoke-Migrations
         }
         'smoke' {

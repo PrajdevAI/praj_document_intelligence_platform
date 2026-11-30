@@ -28,6 +28,7 @@ import re
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 TEMPLATE = ROOT / "infra" / "cloudformation" / "main.yaml"
+DEPLOY_PS1 = ROOT / "deploy.ps1"
 
 
 def _template_text() -> str:
@@ -181,6 +182,46 @@ def test_s3_endpoint_route_table_attach_command_output_exists():
     assert "modify-vpc-endpoint" in m.group(0) and "add-route-table-ids" in m.group(0), (
         "DeployH-9: the output must emit the real "
         "`modify-vpc-endpoint --add-route-table-ids` command shape."
+    )
+
+
+def test_deploy_ps1_apply_sequences_network_config_before_migrations():
+    """DeployH-10: in `deploy.ps1`, the 'apply' switch case must call
+    Invoke-Apply -> Invoke-DbIngressAttach -> Invoke-S3EndpointAttach
+    -> Invoke-Migrations in that order. Running Invoke-Migrations before
+    Invoke-DbIngressAttach lands the migrate Lambda in LambdaSG with no
+    inbound path to the RDS SG and it times out trying to reach the DB.
+    """
+    assert DEPLOY_PS1.is_file(), f"deploy.ps1 not found: {DEPLOY_PS1}"
+    text = DEPLOY_PS1.read_text(encoding="utf-8")
+    # Grab the 'apply' switch-case body (from `'apply' {` through the
+    # closing brace at its depth).
+    m = re.search(
+        r"'apply'\s*\{\s*\n(.*?)^\s*\}\s*\n\s*'[a-z]",
+        text,
+        flags=re.MULTILINE | re.DOTALL,
+    )
+    assert m is not None, "apply switch-case not found in deploy.ps1"
+    body = m.group(1)
+
+    def pos(name: str) -> int:
+        m2 = re.search(r"^\s*" + re.escape(name) + r"\b", body, flags=re.MULTILINE)
+        assert m2 is not None, f"{name} not invoked inside the 'apply' switch case"
+        return m2.start()
+
+    p_apply   = pos("Invoke-Apply")
+    p_ingress = pos("Invoke-DbIngressAttach")
+    p_s3      = pos("Invoke-S3EndpointAttach")
+    p_migrate = pos("Invoke-Migrations")
+    order = [p_apply, p_ingress, p_s3, p_migrate]
+    assert order == sorted(order), (
+        "DeployH-10: wrong ordering in deploy.ps1 'apply' switch. "
+        "Required: Invoke-Apply -> Invoke-DbIngressAttach -> "
+        "Invoke-S3EndpointAttach -> Invoke-Migrations. "
+        "Any other order either starves the migrate Lambda of network "
+        "reach to the RDS SG (if DbIngressAttach is after Migrations) "
+        "or silently defers runtime S3 failures to the first real "
+        "request (if S3EndpointAttach is after apply exit)."
     )
 
 
