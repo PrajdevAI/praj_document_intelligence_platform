@@ -562,8 +562,29 @@ Resources:
           logger = logging.getLogger()
           logger.setLevel(logging.INFO)
 
-          s3 = boto3.client("s3")
-          sts = boto3.client("sts")
+          # DeployH-16 (2026-11-30): lazy-build boto3 clients inside the
+          # handler instead of at module import. boto3.client("s3") +
+          # boto3.client("sts") at module-top adds ~400-800 ms of botocore
+          # loader cost to every Lambda INIT -- not acutely blocking for
+          # this SQS-triggered path (no API Gateway deadline), but the
+          # same anti-pattern caused the AppFunction 503 (see DeployH-16
+          # Project Book entry). Keep clients singleton-cached so warm
+          # invocations pay the cost once.
+          _s3 = None
+          _sts = None
+
+          def _get_s3():
+              global _s3
+              if _s3 is None:
+                  _s3 = boto3.client("s3")
+              return _s3
+
+          def _get_sts():
+              global _sts
+              if _sts is None:
+                  _sts = boto3.client("sts")
+              return _sts
+
           PIPELINE_ARN = os.environ["PIPELINE_ARN"]
           SFN_ROLE_ARN = os.environ["PRAJ_SFN_EXECUTION_ROLE_ARN"]
           DEFAULT_KIND = os.environ.get("PRAJ_INGEST_DEFAULT_KIND", "invoice")
@@ -578,7 +599,7 @@ Resources:
           _TENANT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
           def _resolve_tenant(bucket, key):
-              tagging = s3.get_object_tagging(Bucket=bucket, Key=key)
+              tagging = _get_s3().get_object_tagging(Bucket=bucket, Key=key)
               for t in tagging.get("TagSet", []):
                   if t["Key"] == "prajai:tenant":
                       tid = t["Value"]
@@ -592,12 +613,12 @@ Resources:
               )
 
           def _resolve_file_hash(bucket, key):
-              head = s3.head_object(Bucket=bucket, Key=key)
+              head = _get_s3().head_object(Bucket=bucket, Key=key)
               etag = head["ETag"].strip('"')
               if "-" in etag:  # multipart upload; ETag is not sha256-compatible
                   # Security-H — stream the body in 8 KiB chunks so a large
                   # object does not pin all of Lambda's memory before hashing.
-                  obj = s3.get_object(Bucket=bucket, Key=key)
+                  obj = _get_s3().get_object(Bucket=bucket, Key=key)
                   h = hashlib.sha256()
                   for chunk in obj["Body"].iter_chunks(8192):
                       h.update(chunk)
@@ -611,7 +632,7 @@ Resources:
           def _tenant_tagged_sfn(tenant_id, document_id):
               """Phase 9 — assume SfnExecutionRole with tenant_id session tag."""
               session_name = "praj-{}-{}".format(tenant_id, document_id[:8])[:64]
-              resp = sts.assume_role(
+              resp = _get_sts().assume_role(
                   RoleArn=SFN_ROLE_ARN,
                   RoleSessionName=session_name,
                   Tags=[{"Key": "tenant_id", "Value": tenant_id}],

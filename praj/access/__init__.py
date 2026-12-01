@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Annotated, Any
@@ -175,7 +176,16 @@ def create_app() -> FastAPI:
     # In prod, hide /docs, /redoc and /openapi.json. Even behind JWT, the
     # full route map is a free gift to an attacker who has a tenant user's
     # token. Dev + staging keep them for operator ergonomics.
-    _prod = get_settings().is_prod
+    #
+    # DeployH-16 (2026-11-30): read PRAJ_ENV directly instead of calling
+    # get_settings(). create_app() runs at module import (bottom of this
+    # file: `app = create_app()`), and get_settings() -- @lru_cache first
+    # call -- triggers THREE Secrets Manager GetSecretValue calls +
+    # one STS GetCallerIdentity against VPC endpoints; cold-start init
+    # then blew past the Lambda 10s hard init budget and API Gateway
+    # returned 503 to /health. PRAJ_ENV is a CFN-wired Lambda env var
+    # available at import with zero API calls.
+    _prod = os.environ.get("PRAJ_ENV", "").lower() == "prod"
     app = FastAPI(
         title="Praj Document Intelligence",
         version="0.1.0",
@@ -195,7 +205,57 @@ def create_app() -> FastAPI:
 
     @app.get("/health")
     def health() -> dict[str, str]:
+        """Liveness probe. Must NOT touch Secrets Manager, KMS, the DB,
+        or any other dependency -- Lambda INIT already paid for the
+        heavy boot; /health only answers 'the process is alive'. Keep
+        at O(microseconds) so API Gateway's 30s cold-start wait never
+        trips."""
         return {"status": "ok"}
+
+    @app.get("/ready")
+    def ready():
+        """Readiness probe (DeployH-16). Exercises the two external
+        dependencies the runtime needs:
+
+          1. get_settings() -- hydrates the Secrets Manager + STS
+             cache that /health deliberately avoids.
+          2. SELECT 1 round-trip to the configured database.
+
+        Returns 200 only when both succeed; 503 with a per-check
+        breakdown otherwise. A separate engine is used so the shared
+        pool is not disturbed by a cold probe."""
+        from fastapi.responses import JSONResponse
+        checks: dict[str, str] = {}
+        settings_obj: Any = None
+        try:
+            settings_obj = get_settings()
+            checks["settings"] = "ok"
+        except Exception as exc:  # noqa: BLE001 — probe must catch anything
+            return JSONResponse(
+                status_code=503,
+                content={"status": "degraded",
+                         "settings": f"err: {type(exc).__name__}"},
+            )
+
+        try:
+            from sqlalchemy import create_engine
+            from sqlalchemy import text as sa_text
+            eng = create_engine(settings_obj.db_url, pool_pre_ping=True)
+            try:
+                with eng.connect() as conn:
+                    conn.execute(sa_text("SELECT 1"))
+                checks["db"] = "ok"
+            finally:
+                eng.dispose()
+        except Exception as exc:  # noqa: BLE001 — probe must catch anything
+            return JSONResponse(
+                status_code=503,
+                content={"status": "degraded", **checks,
+                         "db": f"err: {type(exc).__name__}"},
+            )
+
+        return JSONResponse(status_code=200,
+                            content={"status": "ok", **checks})
 
     @app.post("/documents")
     def upload_document(
