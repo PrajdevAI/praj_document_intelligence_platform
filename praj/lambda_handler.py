@@ -77,20 +77,81 @@ def _run_alembic_upgrade_head(db_credentials: dict | None = None) -> dict[str, A
 
     cfg = Config(ini_path)
     cfg.set_main_option("script_location", scripts_abs)
+    script = ScriptDirectory.from_config(cfg)
+    expected_head = script.get_current_head()
+
+    # DeployH-13 (2026-11-30): previously this function returned
+    # {"status": "ok", "ran": <head-from-script>} on any non-exception
+    # return from command.upgrade. That is wrong in two ways:
+    # (a) if command.upgrade silently did nothing (empty versions dir,
+    #     race-lost CREATE TABLE alembic_version against a concurrent
+    #     invocation that the AWS CLI fired on a 60s socket-read-
+    #     timeout retry), the "head" we return is the FILE head, not
+    #     what the DB actually reached;
+    # (b) if command.upgrade raised, the exception bubbled to Lambda's
+    #     unhandled-error path -- correct behaviour, but Lambda then
+    #     reports FunctionError=Unhandled with no structured detail.
+    # Fix: verify against the DB's actual alembic_version after the
+    # upgrade attempt, and catch structured exceptions. On mismatch
+    # or exception, return a specific error status instead of a
+    # bare success. Both paths are idempotent -- a safe retry is a
+    # no-op once the DB is at head.
+    upgrade_err: str | None = None
     try:
         command.upgrade(cfg, "head")
-    finally:
-        # Scrub the migrate URL from env regardless of outcome so the
-        # runtime path (if the same container is re-used for a non-
-        # migrate invocation on a warm start) cannot reach it.
-        if db_credentials:
-            os.environ.pop("PRAJ_DB_URL", None)
-            from praj.config import get_settings
-            get_settings.cache_clear()
+    except Exception as exc:  # noqa: BLE001 — Alembic raises diverse OperationalErrors, IntegrityErrors, etc.; narrow structured status more useful than the stack
+        upgrade_err = f"{type(exc).__name__}: {exc}"
 
-    script = ScriptDirectory.from_config(cfg)
-    head = script.get_current_head()
-    return {"status": "ok", "ran": head}
+    # Verify the DB actually reached `head`. The migrate URL is still
+    # in $PRAJ_DB_URL at this point (before the scrub below), so this
+    # SELECT runs under the same praj_migrator creds the upgrade used.
+    actual_version: str | None = None
+    verify_err: str | None = None
+    try:
+        from sqlalchemy import create_engine, text  # noqa: PLC0415 — local import keeps warm path lean
+        from praj.config import get_settings  # noqa: PLC0415
+        engine = create_engine(get_settings().db_url, pool_pre_ping=True)
+        try:
+            with engine.connect() as conn:
+                row = conn.execute(
+                    text("SELECT version_num FROM alembic_version LIMIT 1")
+                ).fetchone()
+                actual_version = row[0] if row else None
+        finally:
+            engine.dispose()
+    except Exception as exc:  # noqa: BLE001 — table may not exist yet; report structured
+        verify_err = f"{type(exc).__name__}: {exc}"
+
+    # Scrub the migrate URL from env regardless of outcome so a warm
+    # non-migrate invocation on the same container cannot reach it.
+    if db_credentials:
+        os.environ.pop("PRAJ_DB_URL", None)
+        from praj.config import get_settings  # noqa: PLC0415
+        get_settings.cache_clear()
+
+    if upgrade_err is not None:
+        return {
+            "status": "error",
+            "reason": "alembic upgrade head raised",
+            "detail": upgrade_err,
+            "actual_version": actual_version,
+            "expected_head": expected_head,
+        }
+    if verify_err is not None:
+        return {
+            "status": "error",
+            "reason": "post-upgrade verification query failed",
+            "detail": verify_err,
+            "expected_head": expected_head,
+        }
+    if actual_version != expected_head:
+        return {
+            "status": "error",
+            "reason": "alembic_version did not reach head",
+            "actual_version": actual_version,
+            "expected_head": expected_head,
+        }
+    return {"status": "ok", "ran": expected_head, "verified": actual_version}
 
 
 def _migrate_auth_ok(event: dict, context: Any) -> bool:

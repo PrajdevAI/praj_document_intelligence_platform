@@ -29,6 +29,7 @@ import re
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 TEMPLATE = ROOT / "infra" / "cloudformation" / "main.yaml"
 DEPLOY_PS1 = ROOT / "deploy.ps1"
+LAMBDA_HANDLER = ROOT / "praj" / "lambda_handler.py"
 
 
 def _template_text() -> str:
@@ -182,6 +183,108 @@ def test_s3_endpoint_route_table_attach_command_output_exists():
     assert "modify-vpc-endpoint" in m.group(0) and "add-route-table-ids" in m.group(0), (
         "DeployH-9: the output must emit the real "
         "`modify-vpc-endpoint --add-route-table-ids` command shape."
+    )
+
+
+def test_redact_arn_for_log_covers_json_password_key():
+    """DeployH-13 (2026-11-30): the migrate Lambda invoke payload
+    embeds plaintext praj_migrator password inside
+    db_credentials.password. Redact-ArnForLog's prior regex only
+    matched "auth_token":"..." in JSON form, so `Invoke-Aws`'s
+    cmdLine log at .deploy/log-*.txt was leaking the DB plaintext.
+    The function must now also redact JSON "password":"..." forms
+    (case-insensitive).
+    """
+    assert DEPLOY_PS1.is_file(), f"deploy.ps1 not found: {DEPLOY_PS1}"
+    text = DEPLOY_PS1.read_text(encoding="utf-8")
+    # Grab the Redact-ArnForLog function body.
+    m = re.search(
+        r"function Redact-ArnForLog\s*\{(.*?)\n\}",
+        text,
+        flags=re.DOTALL,
+    )
+    assert m is not None, "Redact-ArnForLog function body not found"
+    body = m.group(1)
+    assert '"password' in body and "REDACTED" in body, (
+        "DeployH-13: Redact-ArnForLog must include a JSON "
+        '"password":"..." redaction (plus the other sensitive keys).'
+    )
+    # Verify the IgnoreCase flag is wired so "Password" / "PASSWORD"
+    # also redact.
+    assert "IgnoreCase" in body, (
+        "DeployH-13: JSON-key redaction must be case-insensitive so "
+        "'Password'/'PASSWORD' also mask."
+    )
+
+
+def test_invoke_migrations_pins_cli_read_timeout_and_disables_retry():
+    """DeployH-13 (2026-11-30): AWS CLI defaults to 60s --cli-read-
+    timeout and Invoke-Aws sets AWS_MAX_ATTEMPTS=3. A cold migrate
+    Lambda regularly exceeds 60s on the first invoke, causing the
+    CLI to retry -- spawning a SECOND concurrent Lambda invocation
+    that races the first on CREATE TABLE alembic_version. The
+    migrate call must pin --cli-read-timeout 900 AND override
+    AWS_MAX_ATTEMPTS to 1 for the single invoke.
+    """
+    assert DEPLOY_PS1.is_file(), f"deploy.ps1 not found: {DEPLOY_PS1}"
+    text = DEPLOY_PS1.read_text(encoding="utf-8")
+    m = re.search(
+        r"function Invoke-Migrations\s*\{(.*?)\n\}",
+        text,
+        flags=re.DOTALL,
+    )
+    assert m is not None, "Invoke-Migrations function body not found"
+    body = m.group(1)
+    assert "--cli-read-timeout" in body and "900" in body, (
+        "DeployH-13: Invoke-Migrations must pass "
+        "`--cli-read-timeout 900` to `aws lambda invoke`."
+    )
+    assert re.search(
+        r"SetEnvironmentVariable\(\s*'AWS_MAX_ATTEMPTS'\s*,\s*'1'",
+        body,
+    ), (
+        "DeployH-13: Invoke-Migrations must override "
+        "AWS_MAX_ATTEMPTS=1 (process-level) around the lambda "
+        "invoke so CLI retries cannot spawn concurrent migrate "
+        "invocations."
+    )
+
+
+def test_run_alembic_upgrade_head_verifies_db_reached_head():
+    """DeployH-13 (2026-11-30): the handler previously returned
+    {status:ok, ran:<file-head>} on any non-exception return from
+    alembic.command.upgrade -- but command.upgrade can silently
+    do nothing (empty versions dir, concurrent-race rollback,
+    swallowed exception). Return error if the DB's actual
+    alembic_version does not equal the file head.
+    """
+    assert LAMBDA_HANDLER.is_file(), f"lambda_handler.py not found: {LAMBDA_HANDLER}"
+    text = LAMBDA_HANDLER.read_text(encoding="utf-8")
+    m = re.search(
+        r"def _run_alembic_upgrade_head\b(.*?)\n(?=def |\Z)",
+        text,
+        flags=re.DOTALL,
+    )
+    assert m is not None, "_run_alembic_upgrade_head function body not found"
+    body = m.group(1)
+    assert "SELECT version_num FROM alembic_version" in body, (
+        "DeployH-13: handler must SELECT version_num FROM "
+        "alembic_version after upgrade to verify the DB reached "
+        "the file head."
+    )
+    assert "did not reach head" in body, (
+        "DeployH-13: handler must return a specific error status "
+        "when alembic_version does not match the file head."
+    )
+    # And the structural try/except around command.upgrade.
+    assert re.search(r"command\.upgrade\(cfg,\s*\"head\"\)", body), (
+        "DeployH-13: handler must still call "
+        "alembic.command.upgrade(cfg, \"head\")."
+    )
+    assert "upgrade_err" in body, (
+        "DeployH-13: handler must catch exceptions from "
+        "command.upgrade into a structured error status "
+        "(upgrade_err variable name)."
     )
 
 

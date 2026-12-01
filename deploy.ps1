@@ -231,11 +231,26 @@ function Redact-ArnForLog {
     param([string] $Text)
     if ([string]::IsNullOrEmpty($Text)) { return $Text }
     # Redact anything after secret: in Secrets Manager ARNs, anything that
-    # looks like a password=xxx key=value pair, and any JSON auth_token
-    # field value (the migrate payload carries one).
+    # looks like a password=xxx key=value pair, and sensitive JSON field
+    # values (the migrate payload carries db_credentials.password +
+    # auth_token; Secrets Manager get-secret-value output can contain
+    # aws_secret_access_key etc.).
     $redacted = [regex]::Replace($Text, '(secret:[^\s:]+-)([A-Za-z0-9]+)', '$1REDACTED')
     $redacted = [regex]::Replace($redacted, '(password|PGPASSWORD|token|auth_token)=\S+', '$1=REDACTED')
-    $redacted = [regex]::Replace($redacted, '"auth_token"\s*:\s*"[^"]*"', '"auth_token":"REDACTED"')
+    # DeployH-13 (2026-11-30): expand JSON-key redaction. Earlier only
+    # "auth_token":"..." was covered; "password":"..." inside the
+    # migrate payload's db_credentials was LEAKING plaintext into
+    # .deploy/log-*.txt via Invoke-Aws cmdLine logging. Adds case-
+    # insensitive match on every sensitive key that could land in a
+    # logged cmdLine or stderr: password, PGPASSWORD, auth_token,
+    # migrate_token, secret_access_key, aws_secret_access_key,
+    # api_key, token.
+    $redacted = [regex]::Replace(
+        $redacted,
+        '"(auth_token|password|PGPASSWORD|migrate_token|secret_access_key|aws_secret_access_key|api_key|token)"\s*:\s*"[^"]*"',
+        '"$1":"REDACTED"',
+        [System.Text.RegularExpressions.RegexOptions]::IgnoreCase
+    )
     return $redacted
 }
 
@@ -1284,13 +1299,34 @@ function Invoke-Migrations {
             }
             $payloadObj = @{ action = 'migrate'; auth_token = $migToken; db_credentials = $dbCreds }
             $payload = ($payloadObj | ConvertTo-Json -Compress)
-            $inv = Invoke-Aws -Arguments @('lambda','invoke',
-                '--function-name', $fnName,
-                '--payload', $payload,
-                '--cli-binary-format', 'raw-in-base64-out',
-                '--region', $Region,
-                '--output', 'json',
-                $respFile) -TimeoutSec 900 -AllowNonZero
+            # DeployH-13 (2026-11-30): pin the AWS CLI's own read timeout
+            # to match our outer TimeoutSec, AND disable client-side
+            # retries for this single call. The default --cli-read-timeout
+            # is 60s; a cold Lambda doing a VPC-endpoint-fronted
+            # Secrets Manager + KMS fetch + Alembic upgrade can easily
+            # exceed that. When the CLI socket times out it fires a new
+            # Invoke under the Invoke-Aws default AWS_MAX_ATTEMPTS=3,
+            # starting a SECOND concurrent Lambda invocation that races
+            # the first on CREATE TABLE alembic_version. Two scoped
+            # overrides via the process-level env fix both:
+            #   AWS_MAX_ATTEMPTS=1  disables retry for this one call
+            #   --cli-read-timeout 900 matches our outer timeout
+            #   --cli-connect-timeout 10 keeps the connect gate short
+            $oldMax = [Environment]::GetEnvironmentVariable('AWS_MAX_ATTEMPTS', 'Process')
+            [Environment]::SetEnvironmentVariable('AWS_MAX_ATTEMPTS', '1', 'Process')
+            try {
+                $inv = Invoke-Aws -Arguments @('lambda','invoke',
+                    '--function-name', $fnName,
+                    '--payload', $payload,
+                    '--cli-binary-format', 'raw-in-base64-out',
+                    '--cli-read-timeout', '900',
+                    '--cli-connect-timeout', '10',
+                    '--region', $Region,
+                    '--output', 'json',
+                    $respFile) -TimeoutSec 900 -AllowNonZero
+            } finally {
+                [Environment]::SetEnvironmentVariable('AWS_MAX_ATTEMPTS', $oldMax, 'Process')
+            }
         } finally {
             # Scrub plaintext from process memory promptly.
             $migToken = $null; $tokJson = $null; $tokRes = $null

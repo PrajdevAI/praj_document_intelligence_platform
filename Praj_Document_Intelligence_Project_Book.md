@@ -424,6 +424,119 @@ For **ROTATION**, the ordering is: (1) generate new plaintext + SCRAM via `compu
 
 **CI Ruff lint pass (2026-11-29).** The first CI run after pushing the repo surfaced **161 Ruff findings** against `praj/` and `tests/` — a mix of unsorted imports, deprecated `datetime.timezone` / `typing.Union` syntax, unused imports, blind-except patterns, function-call-in-default idioms, nested `with` statements, and an unused-unpacked variable in `test_kms_signer.py`. **133** were safe auto-fixable (`ruff check --fix`) and landed without touching any logic: import sorting (I001), `datetime.timezone` → `UTC` substitutions (UP017, 17 sites), `typing.Union[X, Y]` → `X | Y` (UP007, 12 sites), deprecated `from typing import Callable/Sequence` → `collections.abc` (UP035, 26 sites), f-string placeholder (F541), unsorted `__all__` (RUF022), unused-noqa cleanup (RUF100). A second `--fix --unsafe-fixes` pass handled **7** more: `SIM103` boolean-return simplification in `lambda_handler.py`, `PLW1510` `subprocess.run(check=False)` in the Postgres RLS test (the exit code is inspected explicitly right below), `SIM117` nested-`with` combine, `RUF059` unused unpacked variables in `test_kms_signer.py`, and two `PERF102` `.items()`→`.values()` nits. The remaining **~21 manual-review items** were resolved without changing runtime behaviour: `# noqa: B008` on `fastapi.File(...)` and `typer.Option(...)` defaults (framework idiom — removing them breaks CLI/HTTP parsing), `# noqa: BLE001` with a one-line reason on six intentional blind-catch sites (boto3/botocore diverse exceptions in `bedrock_extractor.py`, STS-unavailable in `config.py`, user-input parser errors in `access/__init__.py` upload path, retry-stamp site in `resolve_review_task`, stubber-picky-params fallback in `test_bedrock_extractor.py`, connect-probe skip in `test_rls_postgres.py`), `# noqa: TRY004` with reason on the config-loader and ledger-store raises (RuntimeError/ValueError are the project-wide load-error categories; swapping to TypeError would be a cross-module ripple), `# noqa: S110` paired with the existing `BLE001` on two cleanup-swallow paths (`lambda_handler` deps-close + `stage_deps` S3 orphan-cleanup), `# noqa: S102` on the two `exec(compile(src, ...))` sites in `test_phase9_session_tagging.py` (intentional — the IngestLambda handler lives as CFN inline-ZipFile text, not an importable module), `# noqa: B017` on `pytest.raises(Exception)` for the Postgres RLS cross-tenant INSERT test (psycopg raises diverse concrete errors across versions), and `TRY401` fixed by removing the redundant `exc` arg from `logger.exception(...)` since the traceback is already captured. Three unused imports were deleted outright: `datetime.timezone` from `access/__init__.py`, `evidence/__init__.py`, and `workflow/__init__.py`; `_current_tenant` from `access/__init__.py` imports (set/reset were the only usages); `Sequence` and `enforce` from `workflow/__init__.py`. **Local validation.** Ruff: **All checks passed.** pytest: **160 passed / 4 skipped** (unchanged from pre-lint baseline — the fixes are mechanical and did not touch any assertion). bandit `-r praj/ -ll -q`: clean. cfn-lint on `infra/cloudformation/main.yaml`: **0 E / 0 W**. pip-audit (with the documented exception register for `python-jose` PYSEC-2026-4298 + `diskcache` PYSEC-2026-2447 + `ecdsa` PYSEC-2026-1325): **0 new findings**, 5 ignored. Mypy best-effort reports 5 pre-existing errors (all in `recovery.py`, `verifier_cli.py:105`, `ledger_store.py:70`, `stage_deps.py:121` — assignment-type positions none of which this pass touched; CI runs mypy with `|| true`). **Still owner-side.** Push the commit to `origin main` so CI can re-run and the `docker-build` arm64 image artifact can produce.
 
+**Migrate-Lambda CLI retry race, log password leak, and silent-success handler (DeployH-13, 2026-11-30).** First post-DeployH-12 apply reported `Migrations: lambda upgrade head OK` yet `psql \d` on `praj_staging` showed no `public.alembic_version` table. Three interlocking root causes:
+
+**(a) AWS CLI retry race spawned concurrent Lambda invocations.** The default `--cli-read-timeout` is 60 s for sync Lambda invokes; `Invoke-Aws` defaults `AWS_MAX_ATTEMPTS=3`. A cold migrate Lambda doing VPC-endpoint-fronted Secrets Manager + KMS + Alembic reliably exceeds 60 s on first invoke — one observed cold run took 239.7 s. Each 60-s socket read timeout triggered a fresh `aws lambda invoke` under `botocore`'s retry fabric, so three concurrent Lambda invocations ran against the same DB. `alembic.command.upgrade("head")` has no advisory-lock discipline; the three invocations raced on `CREATE TABLE alembic_version` and some mix of rollbacks + lock contention left the DB without the alembic_version table at all. The one invocation whose CLI happened to still be listening at the socket return time reported success — a false signal.
+
+**(b) Password plaintext leaked into `.deploy/log-*.txt`.** The migrate invoke payload is `{"action":"migrate","auth_token":"...","db_credentials":{"username":"praj_migrator","password":"<plaintext>",...}}`. `Redact-ArnForLog` masked `"auth_token":"..."` (JSON form) and `password=...` (query-string form) but NOT `"password":"..."` (JSON form). The full cmdLine is logged via `Write-Log` at the top of `Invoke-Aws`, so every retry wrote the plaintext praj_migrator password to the session log. The leak is confined to operator-local `.deploy/log-*.txt` (gitignored, never pushed), but is still a compliance surface because any post-session log collection would exfiltrate it.
+
+**(c) Handler returned `status=ok` on no-op upgrades.** `_run_alembic_upgrade_head` ended with `return {"status":"ok","ran": script.get_current_head()}` — where `ran` was the FILE head, not the DB's actual `alembic_version`. If `command.upgrade` silently did nothing (empty-versions race-loss, concurrent CREATE conflict swallowed by rollback, no versions in script location), the handler still returned a bare success. Together with (a), the operator saw `Migrations: lambda upgrade head OK (head=0004_sweeper_privileged_rls)` even when the DB was untouched.
+
+**Fixes (one commit, three files).**
+
+- `deploy.ps1::Redact-ArnForLog` — extended JSON-key redaction to case-insensitive `"(auth_token|password|PGPASSWORD|migrate_token|secret_access_key|aws_secret_access_key|api_key|token)":"..."`. Legacy `password=...` + secret-ARN-tail patterns retained.
+- `deploy.ps1::Invoke-Migrations` — the `aws lambda invoke` call now passes `--cli-read-timeout 900 --cli-connect-timeout 10` AND temporarily sets process-env `AWS_MAX_ATTEMPTS=1` via `[Environment]::SetEnvironmentVariable(... 'Process')` wrapped in a try/finally that restores the prior value. The outer `Invoke-Aws -TimeoutSec 900` matching the CLI read timeout. Single call; no CLI-side retry; no concurrent races.
+- `praj/lambda_handler.py::_run_alembic_upgrade_head` — wraps `command.upgrade(cfg, "head")` in a try/except that captures structured `upgrade_err` without bubbling; adds a post-upgrade SELECT `version_num FROM alembic_version LIMIT 1` using the SAME migrate URL still in `PRAJ_DB_URL`; returns `{"status":"error","reason":"alembic_version did not reach head","actual_version":...,"expected_head":...}` on mismatch OR `{"status":"error","reason":"alembic upgrade head raised","detail":...}` on exception. Safe retry is natural: a second invocation on an already-migrated DB SELECTs the correct version and returns `{"status":"ok","ran":...,"verified":...}` without re-running migrations. The `finally` block that scrubs `PRAJ_DB_URL` + clears the `get_settings` cache runs AFTER the verification, so the SELECT uses the migrate URL (praj_migrator) while in scope.
+
+**Regression tests (three new).** `tests/security/test_cfn_kms_deploy_readiness.py` gains: `test_redact_arn_for_log_covers_json_password_key` (asserts the `"password"` JSON pattern + IgnoreCase in the function body); `test_invoke_migrations_pins_cli_read_timeout_and_disables_retry` (asserts `--cli-read-timeout 900` and `SetEnvironmentVariable('AWS_MAX_ATTEMPTS','1'...)` in the function body); `test_run_alembic_upgrade_head_verifies_db_reached_head` (asserts the SELECT + "did not reach head" + `upgrade_err` + `command.upgrade(cfg, "head")` structural anchors). Suite now **175 passed / 5 skipped** (+3 from 172/5). cfn-lint 0 findings. `deploy.ps1` PS 5.1 parse 0 errors. paramfile-json PASS. argv-quoting 15 / 15.
+
+**Not touched.** Architecture, Alembic migrations, IAM JSON files, production DB, CloudFormation template. The approved architecture is preserved; the Lambda handler changes stay inside `_run_alembic_upgrade_head` and the `_migrate_auth_ok` + handler-dispatch surface is unchanged.
+
+**Operator password rotation (because the praj_migrator plaintext was logged in prior `.deploy/log-*.txt`).** This is out-of-band of the regular deploy and must run under the operator's AWS identity:
+
+```powershell
+# 1. New plaintext for praj_migrator (32-byte URL-safe-b64) + the SCRAM verifier.
+$buf = New-Object byte[] 32
+[System.Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($buf)
+$env:PRAJ_MIGRATOR_PLAINTEXT = [Convert]::ToBase64String($buf).TrimEnd('=').Replace('+','-').Replace('/','_')
+$env:PRAJ_MIGRATOR_PW = & scripts/db/compute-scram-password.ps1 -PasswordFromEnv -EnvVarName PRAJ_MIGRATOR_PLAINTEXT
+"PRAJ_MIGRATOR_PW shape OK: " + ($env:PRAJ_MIGRATOR_PW -match '^SCRAM-SHA-256\$[0-9]+:[A-Za-z0-9+/=]+\$[A-Za-z0-9+/=]+:[A-Za-z0-9+/=]+$')
+
+# 2. Fetch master password from its Secrets Manager secret (same one Step 1 of
+#    the bootstrap used); refuse to proceed if unset.
+$masterArn = "<paste the master secret ARN captured during bootstrap>"
+$masterSecret = aws secretsmanager get-secret-value --secret-id $masterArn --region $REGION --query SecretString --output text | ConvertFrom-Json
+$env:PGPASSWORD = $masterSecret.password
+$env:PGHOST     = (Get-Content .deploy/params.staging.local.json -Raw | ConvertFrom-Json).ExistingDbClusterEndpoint
+$env:PGPORT     = "5432"
+$env:PGDATABASE = "postgres"
+$env:PGUSER     = $masterSecret.username
+
+# 3. Rotate in-place via bootstrap-staging.sql's allow_rotate branch.
+psql -v ON_ERROR_STOP=1 `
+     -v target_endpoint=$env:PGHOST `
+     -v target_db=praj_staging `
+     -v allow_rotate=1 `
+     -f scripts/db/bootstrap-staging.sql
+
+# 4. Update the Secrets Manager praj/staging/db/migrator secret with the
+#    NEW plaintext so the next deploy.ps1 Invoke-Migrations pulls the
+#    rotated creds. username + host + port + dbname + engine unchanged.
+$migArn = (Get-Content .deploy/secrets-arns.json -Raw | ConvertFrom-Json).MIGRATE_DB_SECRET_ARN
+$migPayload = @{
+    username = "praj_migrator"
+    password = $env:PRAJ_MIGRATOR_PLAINTEXT
+    engine   = "postgres"
+    host     = $env:PGHOST
+    port     = 5432
+    dbname   = "praj_staging"
+} | ConvertTo-Json -Compress
+aws secretsmanager put-secret-value --secret-id $migArn --secret-string $migPayload --region $REGION | Out-Null
+"migrator secret rotated"
+
+# 5. Scrub from process memory.
+$env:PRAJ_MIGRATOR_PLAINTEXT = ""
+$env:PRAJ_MIGRATOR_PW = ""
+$env:PGPASSWORD = ""
+
+# 6. Shred the leaked logs. ONLY the log files from the sessions that
+#    logged the plaintext need removal; the gitignore keeps them local.
+#    Review first; delete after.
+Select-String -Path .deploy/log-*.txt -Pattern '"password"\s*:\s*"[^"]*"' |
+    Select-Object Path -Unique
+# If any match found, after review:
+# Remove-Item .deploy/log-*.txt
+```
+
+**Operator migration-only recovery (no CFN change, no re-execute, no re-image).**
+
+```powershell
+$SHA              = "007786cff00c80c0721a0ea76b0a5620ad732a3b"
+$ACCOUNT_ID       = (aws sts get-caller-identity --query Account --output text)
+$REGION           = "us-east-1"
+$ARTIFACT_BUCKET  = "praj-staging-artifacts-$ACCOUNT_ID"
+
+# -Resume + the new fixes: skips execute-change-set, re-writes outputs,
+# re-runs alias flip (no-op on unchanged image), DbIngressAttach + S3
+# EndpointAttach (idempotent), then Invoke-Migrations with the new
+# --cli-read-timeout 900 + AWS_MAX_ATTEMPTS=1 + verified handler.
+# IMPORTANT: this requires the Lambda to pull the ROTATED secret, so
+# the Lambda container's cold-start lru_cache on get_settings() must
+# be cleared. Force a cold start by bumping an env var on the Lambda:
+
+aws lambda update-function-configuration `
+    --function-name praj-staging-app `
+    --environment "Variables={PRAJ_DEPLOY_REV=$(Get-Date -Format yyyyMMddHHmmss)}" `
+    --region $REGION | Out-Null
+aws lambda wait function-updated --function-name praj-staging-app --region $REGION
+
+.\deploy.ps1 -Action apply -ConfirmApply -Resume `
+    -ParamsPath .deploy/params.staging.local.json `
+    -ArtifactBucket $ARTIFACT_BUCKET `
+    -SkipPackage -ImageTag $SHA `
+    -AccountId $ACCOUNT_ID -Region $REGION
+
+# Expected tail:
+#   INFO Migrations: invoking praj-staging-app (action=migrate, unqualified; db_credentials inline from MigrateDbSecretArn)
+#   INFO Migrations: lambda upgrade head OK (head=0004_sweeper_privileged_rls)
+#
+# If the handler returned {"status":"error", "reason":"alembic_version did not reach head", ...}
+# deploy.ps1 will throw with that detail in the Write-Log output -- read
+# .deploy/migrate-response.json for the structured error.
+```
+
+**Still owner-side.** Rotate the password (steps 1–5 above), scrub leaked logs (step 6), then run the migration-only recovery. No CI push, no image rebuild; reuses ECR SHA `007786c…`.
+
 **deploy.ps1 Invoke-Apply undefined-variable bug + -Resume switch (DeployH-12, 2026-11-30).** First `CREATE_COMPLETE` after the DeployH-7/8/9/10/11 fixes was followed by an immediate PowerShell crash: `Cannot bind argument to parameter 'InputObject' because it is null.` **Exact failing line.** `deploy.ps1:1030` (pre-fix) — `$outputs = $outs.Stdout | ConvertFrom-Json`. The variable `$outs` was never defined in `Invoke-Apply`; the in-scope describe-stacks responses are `$d` (describe-change-set at line ~954), `$ds` (describe-stacks safety check at line ~998), `$dsRes` / `$dsObj` (describe-stacks for outputs capture at line ~1027), and the already-computed `$outputsArr` at line ~1036. PowerShell 5.1 silently returns `$null` for property access on `$null`, so `$null.Stdout` returned `$null`, `$null | ConvertFrom-Json` returned `$null`, and the next line `$fnName = ($outputs | Where-Object { $_.OutputKey -eq 'FunctionName' }).OutputValue` fired the terminating cmdlet-binding error. This is a pre-existing bug that every prior apply attempt in this deployment series had shielded, because each one failed at CFN (DeployH-7 KMS log groups → DeployH-8 S3→SQS → DeployH-11 SfnExecutionRole trust) before ever reaching line 1030. The first successful CFN apply exposed it.
 
 **Fix.** Replaced `$outs.Stdout | ConvertFrom-Json` with `$outputs = $outputsArr` (reusing the array already computed at the `$outputsArr = @($dsObj.Stacks[0].Outputs)` write-to-file line immediately above — no extra I/O, no re-describe race) + a guarded empty-outputs check: `if (-not $outputs -or @($outputs).Count -eq 0) { throw "Apply: stack outputs are empty ..." }`. No other call site in the file references `$outs` (grep confirms single occurrence), so this is a one-line fix.
