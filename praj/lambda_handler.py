@@ -159,6 +159,22 @@ def _migrate_auth_ok(event: dict, context: Any) -> bool:
     """Both gates must pass:
     (1) payload auth_token hmac-equal to PRAJ_MIGRATE_TOKEN;
     (2) invocation not through the :live alias (API-Gateway-reachable)."""
+    # DeployH-17 (2026-11-30): PRAJ_MIGRATE_TOKEN is populated as a
+    # side effect of praj.config._hydrate_env_from_secrets_manager()
+    # (called from get_settings()), which reads PRAJ_MIGRATE_TOKEN_ARN
+    # and writes the plaintext token into os.environ. Pre-DeployH-16
+    # that side effect fired at module import because create_app()
+    # called get_settings() at the top of praj/access/__init__.py.
+    # DeployH-16 moved that call out of module import to fix the
+    # 10 s cold-start INIT timeout -- correct fix, but it left this
+    # gate reading an unset env var and returning {"status":"forbidden"}
+    # on every migrate invoke. Explicitly hydrate here so the warm
+    # path is unaffected (get_settings is @lru_cache(maxsize=1)) and
+    # the cold migrate invoke pays the one-time Secrets Manager
+    # fetch inside its 300 s timeout, not the 10 s INIT.
+    from praj.config import get_settings
+    get_settings()
+
     expected = os.environ.get("PRAJ_MIGRATE_TOKEN")
     if not expected:
         return False

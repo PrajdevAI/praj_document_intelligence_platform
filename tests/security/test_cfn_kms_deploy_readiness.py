@@ -376,6 +376,57 @@ def test_sfn_execution_role_depends_on_ingest_lambda_role():
     )
 
 
+def test_deploy_ps1_apply_does_not_skip_alias_flip_on_unchanged_sha():
+    """DeployH-17: deploy.ps1 Invoke-Apply previously carried
+        if ($newSha -eq $oldSha) { return }
+    right before the publish-version + update-alias block. CFN's own
+    execute-change-set already updates AppFunction's code when
+    AppFunction.Code.ImageUri changes, so by the time deploy.ps1's
+    alias block runs, $LATEST reflects the new image and
+    $oldSha == $newSha -- the early return then skipped the alias
+    flip and left :live + :stage pinned to an older numbered version.
+    Operators had to run `update-alias --function-version <new>`
+    manually. Fix: always publish-version + flip on apply. Guard
+    against reintroducing the early return.
+    """
+    assert DEPLOY_PS1.is_file(), f"deploy.ps1 not found: {DEPLOY_PS1}"
+    text = DEPLOY_PS1.read_text(encoding="utf-8")
+    m = re.search(
+        r"function Invoke-Apply\s*\{(.*?)\n\}",
+        text,
+        flags=re.DOTALL,
+    )
+    assert m is not None, "Invoke-Apply function body not found"
+    body = m.group(1)
+
+    # Scan non-comment lines for the exact early-return pattern.
+    non_comment = "\n".join(
+        line for line in body.splitlines()
+        if not line.lstrip().startswith("#")
+    )
+    # Must NOT contain `if ($newSha -eq $oldSha) { return }` or an
+    # equivalent single-liner that short-circuits before publish.
+    bad = re.search(
+        r"if\s*\(\s*\$newSha\s*-eq\s*\$oldSha\s*\)\s*\{\s*(?:Write-Log[^}]*)?\s*return\s*\}",
+        non_comment,
+    )
+    assert bad is None, (
+        "DeployH-17: `if ($newSha -eq $oldSha) { return }` reintroduced "
+        "in Invoke-Apply. CFN's execute-change-set may have already "
+        "updated $LATEST, so this early return leaves :live + :stage "
+        "stuck at an older numbered version. Always publish + flip."
+    )
+    # And publish-version + update-alias must still be reachable.
+    assert "publish-version" in body, (
+        "DeployH-17: Invoke-Apply must still call `publish-version` to "
+        "create a numbered Lambda version per apply."
+    )
+    assert "update-alias" in body, (
+        "DeployH-17: Invoke-Apply must still call `update-alias` to "
+        "flip :stage and :live to the newly-published version."
+    )
+
+
 def test_deploy_ps1_apply_sequences_network_config_before_migrations():
     """DeployH-10: in `deploy.ps1`, the 'apply' switch case must call
     Invoke-Apply -> Invoke-DbIngressAttach -> Invoke-S3EndpointAttach

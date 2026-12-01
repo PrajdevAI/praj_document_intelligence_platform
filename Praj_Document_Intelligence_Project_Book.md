@@ -424,6 +424,105 @@ For **ROTATION**, the ordering is: (1) generate new plaintext + SCRAM via `compu
 
 **CI Ruff lint pass (2026-11-29).** The first CI run after pushing the repo surfaced **161 Ruff findings** against `praj/` and `tests/` — a mix of unsorted imports, deprecated `datetime.timezone` / `typing.Union` syntax, unused imports, blind-except patterns, function-call-in-default idioms, nested `with` statements, and an unused-unpacked variable in `test_kms_signer.py`. **133** were safe auto-fixable (`ruff check --fix`) and landed without touching any logic: import sorting (I001), `datetime.timezone` → `UTC` substitutions (UP017, 17 sites), `typing.Union[X, Y]` → `X | Y` (UP007, 12 sites), deprecated `from typing import Callable/Sequence` → `collections.abc` (UP035, 26 sites), f-string placeholder (F541), unsorted `__all__` (RUF022), unused-noqa cleanup (RUF100). A second `--fix --unsafe-fixes` pass handled **7** more: `SIM103` boolean-return simplification in `lambda_handler.py`, `PLW1510` `subprocess.run(check=False)` in the Postgres RLS test (the exit code is inspected explicitly right below), `SIM117` nested-`with` combine, `RUF059` unused unpacked variables in `test_kms_signer.py`, and two `PERF102` `.items()`→`.values()` nits. The remaining **~21 manual-review items** were resolved without changing runtime behaviour: `# noqa: B008` on `fastapi.File(...)` and `typer.Option(...)` defaults (framework idiom — removing them breaks CLI/HTTP parsing), `# noqa: BLE001` with a one-line reason on six intentional blind-catch sites (boto3/botocore diverse exceptions in `bedrock_extractor.py`, STS-unavailable in `config.py`, user-input parser errors in `access/__init__.py` upload path, retry-stamp site in `resolve_review_task`, stubber-picky-params fallback in `test_bedrock_extractor.py`, connect-probe skip in `test_rls_postgres.py`), `# noqa: TRY004` with reason on the config-loader and ledger-store raises (RuntimeError/ValueError are the project-wide load-error categories; swapping to TypeError would be a cross-module ripple), `# noqa: S110` paired with the existing `BLE001` on two cleanup-swallow paths (`lambda_handler` deps-close + `stage_deps` S3 orphan-cleanup), `# noqa: S102` on the two `exec(compile(src, ...))` sites in `test_phase9_session_tagging.py` (intentional — the IngestLambda handler lives as CFN inline-ZipFile text, not an importable module), `# noqa: B017` on `pytest.raises(Exception)` for the Postgres RLS cross-tenant INSERT test (psycopg raises diverse concrete errors across versions), and `TRY401` fixed by removing the redundant `exc` arg from `logger.exception(...)` since the traceback is already captured. Three unused imports were deleted outright: `datetime.timezone` from `access/__init__.py`, `evidence/__init__.py`, and `workflow/__init__.py`; `_current_tenant` from `access/__init__.py` imports (set/reset were the only usages); `Sequence` and `enforce` from `workflow/__init__.py`. **Local validation.** Ruff: **All checks passed.** pytest: **160 passed / 4 skipped** (unchanged from pre-lint baseline — the fixes are mechanical and did not touch any assertion). bandit `-r praj/ -ll -q`: clean. cfn-lint on `infra/cloudformation/main.yaml`: **0 E / 0 W**. pip-audit (with the documented exception register for `python-jose` PYSEC-2026-4298 + `diskcache` PYSEC-2026-2447 + `ecdsa` PYSEC-2026-1325): **0 new findings**, 5 ignored. Mypy best-effort reports 5 pre-existing errors (all in `recovery.py`, `verifier_cli.py:105`, `ledger_store.py:70`, `stage_deps.py:121` — assignment-type positions none of which this pass touched; CI runs mypy with `|| true`). **Still owner-side.** Push the commit to `origin main` so CI can re-run and the `docker-build` arm64 image artifact can produce.
 
+**DeployH-16 side-effect fallout — migrate-auth hydration + stale-alias flip (DeployH-17, 2026-11-30).** After DeployH-16 moved `get_settings()` out of module import, operator probes surfaced two downstream bugs:
+
+**(a) `/ready` returns 401 through API Gateway — by design.** The HTTP API's default authorizer is a JWT authorizer; the only publicly-reachable route is `/health` (explicit `AuthorizationType: NONE` at template line 1061–1063). Adding `/ready` to the public surface would weaken the auth boundary — an attacker could cheaply probe `settings`/`db` health. The operator-correct path is to **invoke the Lambda directly** (unqualified ARN, requires `lambda:InvokeFunction` IAM, not reachable from the internet) with a synthesized API Gateway v2 HTTP event. Mangum unwraps the event, FastAPI routes to `/ready`, and the response comes back in the standard API Gateway v2 response shape. No infra change, no auth weakening. Command below.
+
+**(b) Migrate-auth broken by DeployH-16.** `PRAJ_MIGRATE_TOKEN` is populated in `os.environ` as a **side effect** of `praj.config._hydrate_env_from_secrets_manager()` (called from `get_settings()`), reading `PRAJ_MIGRATE_TOKEN_ARN` and writing the plaintext at config lines 176–181. Pre-DeployH-16 the side effect fired at module import because `create_app()` opened with `get_settings()`. Post-DeployH-16 the side effect never fires until something explicitly calls `get_settings()`. Result: `_migrate_auth_ok` at `lambda_handler.py:162` reads `os.environ.get("PRAJ_MIGRATE_TOKEN")` = `None` → returns `False` → `{"status":"forbidden"}` on every migrate invoke. **Fix.** Added an explicit `from praj.config import get_settings; get_settings()` at the top of `_migrate_auth_ok`. Warm invocations pay nothing (lru_cache hit); the cold migrate invoke pays the one-time SM fetch inside its 300 s timeout, not the 10 s INIT budget. The DeployH-16 cold-start fix for `/health` is preserved — this hydration happens per-invoke for migrate action only, not at module load for everyone.
+
+**(c) Stale alias after apply — operator had to manually `update-alias --function-version 3`.** `deploy.ps1 Invoke-Apply` previously carried:
+
+```powershell
+if ($newSha -eq $oldSha) {
+    Write-Log "image sha unchanged; alias retained at current version" 'INFO'
+    return
+}
+```
+
+CFN's `execute-change-set` already invokes `update-function-code` internally when `AppFunction.Code.ImageUri` changes. By the time deploy.ps1's alias block runs (post-CFN, post-outputs-capture), `$LATEST` already reflects the new image. deploy.ps1's own `update-function-code` is then a no-op (same image URI), so `$newSha == $oldSha` → **early return** → `publish-version` + `update-alias :stage/:live` are skipped. `:live` and `:stage` stay pinned to an older numbered version from a prior deploy.ps1 publish, API Gateway serves the old code, `/health` 503. The operator had to `aws lambda update-alias --function-version 3` by hand to recover. **Fix.** Removed the early return. Invoke-Apply now always `publish-version` + flips both aliases on every apply, regardless of whether `$LATEST`'s sha moved since the pre-update snapshot. One extra numbered Lambda version per apply (bounded; Lambda keeps up to 1000 before pruning is needed). Version description includes the deploy timestamp + sha for audit.
+
+**Why DeployH-16 didn't catch this at review time.** The DeployH-16 cold-start audit focused on module-import work (`create_app` → `get_settings` → SM calls). It did not trace the *side effects* `get_settings()` had on `os.environ` for warm-path consumers (the `_migrate_auth_ok` + `PRAJ_MIGRATE_TOKEN` chain). And the alias-stale bug was invisible pre-DeployH-16 because the aliases *happened* to land correctly on the first apply (fresh stack → publish-version → flip to version 1); the bug only manifests on the SECOND apply where CFN's change-set-execute moves `$LATEST` before deploy.ps1's `update-function-code` runs.
+
+**Regression tests (2 new).**
+
+- `test_migrate_auth_hydrates_token_even_when_module_import_skipped` in `tests/unit/test_lambda_cold_start.py` — simulates the cold-container state: `PRAJ_MIGRATE_TOKEN_ARN` present, `PRAJ_MIGRATE_TOKEN` absent, `_fetch_secret_json` stubbed to return `{"migrate_token": "<fixed>"}`. Calls `_migrate_auth_ok` with a matching `auth_token` + a fake context whose `invoked_function_arn` doesn't end with `:live`. Asserts True + that the env var was populated as the side effect.
+- `test_deploy_ps1_apply_does_not_skip_alias_flip_on_unchanged_sha` in `tests/security/test_cfn_kms_deploy_readiness.py` — regex-scans the non-comment lines of `Invoke-Apply` for the exact bug pattern `if ($newSha -eq $oldSha) { return }`. Fails if that early-return pattern is reintroduced. Also asserts `publish-version` + `update-alias` are still reachable.
+
+Suite now **186 passed / 5 skipped** (+2 from 184/5). `ruff check praj tests` exit 0. `cfn-lint infra/cloudformation/main.yaml` exit 0. `deploy.ps1` PS 5.1 parse 0 errors. All sibling regression harnesses still pass.
+
+**Operator: invoke `/ready` directly through Lambda (no API Gateway, no infra change, no auth weakening).** The Lambda handler branches on `event["action"]` first; an API-Gateway-shaped event (no `action` key) falls through to Mangum, which routes to FastAPI. Craft a minimal API Gateway v2 HTTP event for GET /ready, pass it as a file (plaintext never touches argv), and read the Mangum-rendered response:
+
+```powershell
+$fnName = (
+    (Get-Content .deploy/outputs.json -Raw | ConvertFrom-Json) |
+    Where-Object OutputKey -eq 'FunctionName'
+).OutputValue
+
+$evt = @{
+    version        = "2.0"
+    routeKey       = "GET /ready"
+    rawPath        = "/ready"
+    rawQueryString = ""
+    headers        = @{ accept = "application/json"; host = "direct-invoke.local" }
+    requestContext = @{
+        accountId  = "$ACCOUNT_ID"
+        apiId      = "direct-invoke"
+        domainName = "direct-invoke.local"
+        http       = @{
+            method    = "GET"
+            path      = "/ready"
+            protocol  = "HTTP/1.1"
+            sourceIp  = "127.0.0.1"
+            userAgent = "operator-probe"
+        }
+        requestId  = "direct-invoke-$([Guid]::NewGuid().ToString('N').Substring(0,16))"
+        routeKey   = "GET /ready"
+        stage      = '$default'
+        time       = (Get-Date -Format "o")
+        timeEpoch  = [int64]((Get-Date).ToUniversalTime() - (Get-Date '1970-01-01Z')).TotalMilliseconds
+    }
+    isBase64Encoded = $false
+} | ConvertTo-Json -Compress -Depth 6
+
+$payloadFile = New-TemporaryFile
+try {
+    $utf8NoBom = New-Object System.Text.UTF8Encoding $false
+    [System.IO.File]::WriteAllText($payloadFile.FullName, $evt, $utf8NoBom)
+
+    # Unqualified function name -- not :live. The handler has no auth
+    # gate for /ready (the API-Gateway-side JWT authorizer is what
+    # protects it on the public path; this direct invoke is privileged
+    # by IAM lambda:InvokeFunction).
+    aws lambda invoke `
+        --function-name $fnName `
+        --payload "file://$($payloadFile.FullName)" `
+        --cli-binary-format raw-in-base64-out `
+        --cli-read-timeout 60 `
+        --region $REGION `
+        .deploy/_ready-response.json | Out-Null
+}
+finally {
+    Remove-Item $payloadFile.FullName -Force -ErrorAction SilentlyContinue
+}
+
+$resp = Get-Content .deploy/_ready-response.json -Raw | ConvertFrom-Json
+"statusCode=$($resp.statusCode)"
+$resp.body | ConvertFrom-Json | Format-List
+```
+
+Expected output on a healthy Lambda:
+```
+statusCode=200
+
+status   : ok
+settings : ok
+db       : ok
+```
+
+On a degraded Lambda the status is `degraded` and one of `settings` / `db` carries an `err: <ExceptionType>` string — operator triage anchor.
+
+**Not touched.** CloudFormation template, IAM policy JSON files, Alembic migrations, production database, API Gateway integration, the public-route authorization boundary. The `/ready` route stays JWT-protected on the API Gateway path; direct Lambda invoke bypasses API Gateway (standard AWS surface), which is IAM-gated.
+
 **Lambda cold-start — module-import Secrets Manager calls busted the 10 s INIT budget (DeployH-16, 2026-11-30).** After DeployH-15 unblocked migrations and all four Alembic revisions reached `0004_sweeper_privileged_rls`, the next operator smoke against GET `/health` returned **HTTP 503 after ~30 s** with CloudWatch Logs showing a loop of `platform.initReport status=timeout at 10 seconds` entries. The Lambda was never finishing INIT — API Gateway waited the full 30 s and gave up.
 
 **Root cause.** `praj/lambda_handler.py` imports `praj.access` at module load (`from praj.access import app`). `praj/access/__init__.py` ends with `app = create_app()` (line 435), and `create_app()` opened with `_prod = get_settings().is_prod` — which invoked the `@lru_cache(maxsize=1)`-decorated `get_settings()` function in `praj/config.py`. That function's cold-first-call path fires **four network calls**: one `boto3.client("sts").get_caller_identity()` (to build the `arn:aws:secretsmanager:<region>:<account>:secret:` prefix) + three `boto3.client("secretsmanager").get_secret_value(...)` round-trips (one each for `PRAJ_DB_SECRET_ARN`, `PRAJ_JWT_SECRET_ARN`, `PRAJ_MIGRATE_TOKEN_ARN`), each decrypted via KMS. On a VPC-attached Lambda the calls traverse the Secrets Manager + STS + KMS interface endpoints the DeployH-9 audit confirmed exist, but even healthy endpoints add 300–800 ms per call plus botocore session + loader cost. Cumulatively ~4–8 s, plus boto3's own ~500 ms first-import cost, plus SQLAlchemy model-registration cost, trivially exceeded the Lambda 10 s INIT hard budget on container-image functions. Lambda retried INIT; retries kept hitting the same wall; API Gateway returned 503.

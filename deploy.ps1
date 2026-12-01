@@ -1098,11 +1098,20 @@ function Invoke-Apply {
     [void](Invoke-Aws -Arguments @('lambda','wait','function-updated','--function-name',$fnName,'--region',$Region) -TimeoutSec 600)
     Write-Log "Apply: function-updated waiter returned, new sha $($newSha.Substring(0,12))..." 'INFO'
 
-    if ($newSha -eq $oldSha) {
-        Write-Log "image sha unchanged; alias retained at current version" 'INFO'
-        return
-    }
-
+    # DeployH-17 (2026-11-30): the previous early return
+    #   if ($newSha -eq $oldSha) { return }
+    # produced a stale-alias bug: CFN's execute-change-set during a
+    # prior apply already updates AppFunction's code (CFN calls
+    # update-function-code internally when AppFunction.Code.ImageUri
+    # changes). By the time this block runs, $LATEST already reflects
+    # the new image, so $oldSha == $newSha and the alias flip was
+    # skipped -- leaving :live + :stage pinned to an OLDER numbered
+    # version from a prior deploy.ps1 publish. API Gateway served
+    # the old code, operator had to manually `update-alias
+    # --function-version <new>`. Fix: always publish-version + flip
+    # both aliases on apply. Lambda allows many versions; the
+    # version description carries the deploy timestamp + sha so an
+    # audit trail persists in the console.
     $shortSha = $newSha.Substring(0, 12)
     $desc = "deploy " + (Get-Date -Format 'yyyyMMdd-HHmmss') + " sha=$shortSha"
     $verResult = Invoke-Aws -Arguments @('lambda','publish-version','--function-name',$fnName,'--description',$desc,'--region',$Region,'--output','json')

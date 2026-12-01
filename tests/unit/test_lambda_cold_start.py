@@ -146,6 +146,70 @@ def test_health_endpoint_touches_no_secrets_manager_or_sts(monkeypatch):
     )
 
 
+def test_migrate_auth_hydrates_token_even_when_module_import_skipped(monkeypatch):
+    """DeployH-17: pre-DeployH-16, PRAJ_MIGRATE_TOKEN was populated as a
+    side effect of get_settings() at module import (praj.config.
+    _hydrate_env_from_secrets_manager reads PRAJ_MIGRATE_TOKEN_ARN and
+    writes the plaintext into os.environ). DeployH-16 moved get_settings
+    out of module import to fix the cold-start INIT timeout, inadvertently
+    leaving the migrate gate reading an unset env var and returning
+    forbidden on every invoke. Fix: _migrate_auth_ok now calls
+    get_settings() itself so the side effect still fires. This test
+    simulates that cold-start state: PRAJ_MIGRATE_TOKEN unset, only the
+    _ARN present, _fetch_secret_json stubbed. The handler must accept
+    a matching auth_token.
+    """
+    import types
+
+    from praj import lambda_handler
+    from praj.config import get_settings
+
+    # Simulate the Lambda cold-start env: _ARN present, plaintext absent.
+    monkeypatch.delenv("PRAJ_MIGRATE_TOKEN", raising=False)
+    monkeypatch.setenv("PRAJ_MIGRATE_TOKEN_ARN", "arn:fake:secretsmanager:us-east-1:111:secret:mig-xyz")
+    monkeypatch.setenv("PRAJ_DB_SECRET_ARN", "arn:fake:secretsmanager:us-east-1:111:secret:db-xyz")
+    monkeypatch.setenv("PRAJ_DB_URL", "sqlite:///:memory:")
+
+    # Force a fresh lru_cache so the next get_settings() call re-runs
+    # the hydration path.
+    get_settings.cache_clear()
+
+    import praj.config as cfg
+
+    fake_token = "deployh17-unit-token"
+
+    def fake_fetch(arn, region):
+        if arn.endswith("mig-xyz"):
+            return {"migrate_token": fake_token}
+        if arn.endswith("db-xyz"):
+            # Minimum keys to let get_settings succeed without exploding.
+            return {"db_url": "sqlite:///:memory:"}
+        return {}
+
+    monkeypatch.setattr(cfg, "_fetch_secret_json", fake_fetch)
+
+    # Build an invoke context that does NOT end with ":live" (gate 2).
+    fake_ctx = types.SimpleNamespace(
+        invoked_function_arn="arn:aws:lambda:us-east-1:111:function:praj-staging-app"
+    )
+    event = {"action": "migrate", "auth_token": fake_token}
+
+    # Precondition: PRAJ_MIGRATE_TOKEN is NOT set yet (simulating a
+    # fresh container that just received its first migrate invoke).
+    import os as _os
+    assert _os.environ.get("PRAJ_MIGRATE_TOKEN") is None
+
+    assert lambda_handler._migrate_auth_ok(event, fake_ctx) is True, (
+        "DeployH-17: _migrate_auth_ok must hydrate PRAJ_MIGRATE_TOKEN "
+        "via get_settings() when invoked on a cold container; it was "
+        "returning False because the env var was never populated."
+    )
+    # And it should have populated the env var as the side effect.
+    assert _os.environ.get("PRAJ_MIGRATE_TOKEN") == fake_token
+
+    get_settings.cache_clear()
+
+
 def test_ready_endpoint_is_registered_and_returns_200_or_503():
     """GET /ready must exist as a dedicated route (not a catch-all)
     and respond with either 200 (settings + DB both healthy) or
