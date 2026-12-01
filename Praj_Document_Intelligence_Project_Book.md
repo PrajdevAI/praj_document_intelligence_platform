@@ -471,7 +471,7 @@ Select-String -Path .deploy/lambda-logs-recent.txt `
 $masterArn    = "<your master secret ARN; from bootstrap notes or aws secretsmanager list-secrets>"
 $masterSecret = aws secretsmanager get-secret-value --secret-id $masterArn `
     --region $REGION --query SecretString --output text | ConvertFrom-Json
-$env:PGPASSWORD = $masterSecret.password
+$env:PGPASSWORD = ($masterSecret.password)
 $env:PGHOST     = (Get-Content .deploy/params.staging.local.json -Raw | ConvertFrom-Json).ExistingDbClusterEndpoint
 $env:PGPORT     = "5432"
 $env:PGUSER     = $masterSecret.username
@@ -527,7 +527,7 @@ $env:PRAJ_MIGRATOR_PW        = & scripts/db/compute-scram-password.ps1 -Password
 #     effort SET log_statement=none suppresses capture in parameter-
 #     groups that force logging.
 $env:PGUSER     = $masterSecret.username
-$env:PGPASSWORD = $masterSecret.password   # still from Phase A
+$env:PGPASSWORD = ($masterSecret.password)   # still from Phase A
 $env:PGDATABASE = "postgres"
 
 $sql = @'
@@ -627,7 +627,7 @@ On handler-verified failure the migrate step throws with the structured detail f
 
 ```powershell
 $env:PGUSER = $masterSecret.username
-$env:PGPASSWORD = $masterSecret.password
+$env:PGPASSWORD = ($masterSecret.password)
 $env:PGDATABASE = "praj_staging"
 
 psql -At -c "SELECT version_num FROM public.alembic_version"
@@ -680,7 +680,7 @@ $env:PRAJ_MIGRATOR_PW = & scripts/db/compute-scram-password.ps1 -PasswordFromEnv
 #    the bootstrap used); refuse to proceed if unset.
 $masterArn = "<paste the master secret ARN captured during bootstrap>"
 $masterSecret = aws secretsmanager get-secret-value --secret-id $masterArn --region $REGION --query SecretString --output text | ConvertFrom-Json
-$env:PGPASSWORD = $masterSecret.password
+$env:PGPASSWORD = ($masterSecret.password)
 $env:PGHOST     = (Get-Content .deploy/params.staging.local.json -Raw | ConvertFrom-Json).ExistingDbClusterEndpoint
 $env:PGPORT     = "5432"
 $env:PGDATABASE = "postgres"

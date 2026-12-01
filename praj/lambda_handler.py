@@ -108,8 +108,9 @@ def _run_alembic_upgrade_head(db_credentials: dict | None = None) -> dict[str, A
     actual_version: str | None = None
     verify_err: str | None = None
     try:
-        from sqlalchemy import create_engine, text  # noqa: PLC0415 — local import keeps warm path lean
-        from praj.config import get_settings  # noqa: PLC0415
+        from sqlalchemy import create_engine, text
+
+        from praj.config import get_settings
         engine = create_engine(get_settings().db_url, pool_pre_ping=True)
         try:
             with engine.connect() as conn:
@@ -126,7 +127,7 @@ def _run_alembic_upgrade_head(db_credentials: dict | None = None) -> dict[str, A
     # non-migrate invocation on the same container cannot reach it.
     if db_credentials:
         os.environ.pop("PRAJ_DB_URL", None)
-        from praj.config import get_settings  # noqa: PLC0415
+        from praj.config import get_settings
         get_settings.cache_clear()
 
     if upgrade_err is not None:
