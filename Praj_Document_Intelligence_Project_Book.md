@@ -424,6 +424,230 @@ For **ROTATION**, the ordering is: (1) generate new plaintext + SCRAM via `compu
 
 **CI Ruff lint pass (2026-11-29).** The first CI run after pushing the repo surfaced **161 Ruff findings** against `praj/` and `tests/` — a mix of unsorted imports, deprecated `datetime.timezone` / `typing.Union` syntax, unused imports, blind-except patterns, function-call-in-default idioms, nested `with` statements, and an unused-unpacked variable in `test_kms_signer.py`. **133** were safe auto-fixable (`ruff check --fix`) and landed without touching any logic: import sorting (I001), `datetime.timezone` → `UTC` substitutions (UP017, 17 sites), `typing.Union[X, Y]` → `X | Y` (UP007, 12 sites), deprecated `from typing import Callable/Sequence` → `collections.abc` (UP035, 26 sites), f-string placeholder (F541), unsorted `__all__` (RUF022), unused-noqa cleanup (RUF100). A second `--fix --unsafe-fixes` pass handled **7** more: `SIM103` boolean-return simplification in `lambda_handler.py`, `PLW1510` `subprocess.run(check=False)` in the Postgres RLS test (the exit code is inspected explicitly right below), `SIM117` nested-`with` combine, `RUF059` unused unpacked variables in `test_kms_signer.py`, and two `PERF102` `.items()`→`.values()` nits. The remaining **~21 manual-review items** were resolved without changing runtime behaviour: `# noqa: B008` on `fastapi.File(...)` and `typer.Option(...)` defaults (framework idiom — removing them breaks CLI/HTTP parsing), `# noqa: BLE001` with a one-line reason on six intentional blind-catch sites (boto3/botocore diverse exceptions in `bedrock_extractor.py`, STS-unavailable in `config.py`, user-input parser errors in `access/__init__.py` upload path, retry-stamp site in `resolve_review_task`, stubber-picky-params fallback in `test_bedrock_extractor.py`, connect-probe skip in `test_rls_postgres.py`), `# noqa: TRY004` with reason on the config-loader and ledger-store raises (RuntimeError/ValueError are the project-wide load-error categories; swapping to TypeError would be a cross-module ripple), `# noqa: S110` paired with the existing `BLE001` on two cleanup-swallow paths (`lambda_handler` deps-close + `stage_deps` S3 orphan-cleanup), `# noqa: S102` on the two `exec(compile(src, ...))` sites in `test_phase9_session_tagging.py` (intentional — the IngestLambda handler lives as CFN inline-ZipFile text, not an importable module), `# noqa: B017` on `pytest.raises(Exception)` for the Postgres RLS cross-tenant INSERT test (psycopg raises diverse concrete errors across versions), and `TRY401` fixed by removing the redundant `exc` arg from `logger.exception(...)` since the traceback is already captured. Three unused imports were deleted outright: `datetime.timezone` from `access/__init__.py`, `evidence/__init__.py`, and `workflow/__init__.py`; `_current_tenant` from `access/__init__.py` imports (set/reset were the only usages); `Sequence` and `enforce` from `workflow/__init__.py`. **Local validation.** Ruff: **All checks passed.** pytest: **160 passed / 4 skipped** (unchanged from pre-lint baseline — the fixes are mechanical and did not touch any assertion). bandit `-r praj/ -ll -q`: clean. cfn-lint on `infra/cloudformation/main.yaml`: **0 E / 0 W**. pip-audit (with the documented exception register for `python-jose` PYSEC-2026-4298 + `diskcache` PYSEC-2026-2447 + `ecdsa` PYSEC-2026-1325): **0 new findings**, 5 ignored. Mypy best-effort reports 5 pre-existing errors (all in `recovery.py`, `verifier_cli.py:105`, `ledger_store.py:70`, `stage_deps.py:121` — assignment-type positions none of which this pass touched; CI runs mypy with `|| true`). **Still owner-side.** Push the commit to `origin main` so CI can re-run and the `docker-build` arm64 image artifact can produce.
 
+**Recovery-runbook corrections for DeployH-13 (DeployH-14, 2026-11-30).** The DeployH-13 code fixes (JSON password redaction, CLI-retry disablement + read-timeout pin, handler verification) stand without change — all three are defensive hardening that is correct regardless of which specific failure mode fired in production. The *operator runbook* paired with them had six flaws, now corrected:
+
+1. **Wrong ECR image.** The runbook said "reuses ECR SHA `007786c…`". But commit `199c819` modified `praj/lambda_handler.py::_run_alembic_upgrade_head`; the `007786c` image predates that change and would re-run the silent-success handler. The recovery requires a *new* image built from the current HEAD (operator pushes to origin/main → GitHub Actions builds + pushes to ECR → operator uses the new SHA), or a local `deploy.ps1 -Action package` build+push if the operator has Docker + ECR push creds.
+
+2. **Env-var overwrite would delete existing variables.** `aws lambda update-function-configuration --environment "Variables={PRAJ_DEPLOY_REV=...}"` *replaces* the entire environment map — stripping `PRAJ_DB_SECRET_ARN`, `PRAJ_JWT_SECRET_ARN`, `PRAJ_MIGRATE_TOKEN_ARN`, `PRAJ_ENV`, and every other CFN-wired variable. The runbook used it to force a Lambda cold start, which is unnecessary: a new `-ImageTag` causes `deploy.ps1` to run `update-function-code` + `publish-version` + `update-alias`, all of which force a cold start on the next invocation without touching env vars. The env-var bump is removed.
+
+3. **Full bootstrap re-run was excessive.** The runbook invoked `bootstrap-staging.sql` with `allow_rotate=1`, which re-walks 14 DO blocks (TLS gate, role membership checks, DB create, ALTER DEFAULT PRIVILEGES, pgvector extension, self-check). That re-exercises scope well beyond rotating one password. Replaced with a surgical single-statement rotation — client-side SCRAM-SHA-256 verifier via `scripts/db/compute-scram-password.ps1`, then one `ALTER ROLE praj_migrator WITH PASSWORD :'pw';` piped to psql via stdin (never argv). Suppresses session-level `log_statement=all` via a best-effort `SET` wrapped in `DO $$ ... EXCEPTION WHEN insufficient_privilege NULL;` so the SCRAM verifier does not land in CloudWatch RDS logs on parameter-groups that force logging.
+
+4. **Secrets Manager update exposed credentials on argv.** `aws secretsmanager put-secret-value --secret-string "$migPayload"` places the plaintext password in the argv of the `aws` process — visible via `Get-WmiObject Win32_Process`, in `ConsoleHost_history.txt` on default PSReadLine, and (on some RDS parameter groups) in CLI SDK retry-trace logs. Replaced with `--secret-string file://<temp>`: a `New-TemporaryFile` is written with UTF-8-no-BOM, passed as a file reference, and zeroed + removed in `finally`. Plaintext never traverses argv.
+
+5. **Concurrency race was unverified.** The DeployH-13 entry attributed the "success in 239.7 s + no alembic_version" to CLI-retry-induced concurrent invocations. That remains a *candidate* root cause but was never confirmed — `public.alembic_version` could also be missing because (a) `praj_migrator` lacks `CREATE` on `public` (the DeployH-11 recovery may have landed partial grants), (b) the Lambda container embeds an empty `praj/data/migrations/versions/` directory (Dockerfile COPY path may diverge from `pip install -e .`), (c) a cold-start `get_settings()` cached a stale praj_app URL in a warm container that the migrate action's `cache_clear()` didn't reach before `command.upgrade` ran, (d) the migrate secret's plaintext does not match the SCRAM verifier in `pg_authid` (the password-vs-hash mismatch is silent at CreateRole + at connection attempt returns "password authentication failed"), (e) `command.upgrade` raised an exception that the pre-DeployH-13 handler swallowed via the `finally`'s scrub-and-return path. The corrected runbook now opens with a **read-only diagnosis phase** that distinguishes (a)–(e) before touching anything.
+
+6. **Preserving the CFN stack.** The runbook correctly used `-Resume` to avoid `execute-change-set`. The only addition: Phase F now explicitly verifies `alembic_version` *in the DB* post-run rather than trusting the Lambda's response shape.
+
+**Corrected step-by-step recovery.**
+
+---
+
+**Phase A — Diagnose (read-only; no writes to anything).**
+
+```powershell
+$REGION     = "us-east-1"
+$ACCOUNT_ID = (aws sts get-caller-identity --query Account --output text)
+
+# A.1 CFN stack is intact.
+aws cloudformation describe-stacks --stack-name praj-staging --region $REGION `
+    --query 'Stacks[0].{Status:StackStatus, Updated:LastUpdatedTime}' --output table
+# Expect: Status=CREATE_COMPLETE
+
+# A.2 Prior migrate response (if deploy.ps1 captured it).
+if (Test-Path .deploy/migrate-response.json) {
+    Write-Host '--- migrate-response.json ---'
+    Get-Content .deploy/migrate-response.json -Raw
+}
+
+# A.3 Actual Lambda logs (filtered). Count how many invocations ran.
+aws logs tail /aws/lambda/praj-staging-app --region $REGION --since 2h --follow:$false `
+    > .deploy/lambda-logs-recent.txt
+$starts = (Select-String -Path .deploy/lambda-logs-recent.txt -Pattern 'START RequestId').Count
+"RequestId START count in last 2h: $starts"
+Select-String -Path .deploy/lambda-logs-recent.txt `
+    -Pattern 'ERROR|Exception|Traceback|REPORT|alembic|psycopg|password authentication'
+
+# A.4 DB state as master (read-only queries only).
+$masterArn    = "<your master secret ARN; from bootstrap notes or aws secretsmanager list-secrets>"
+$masterSecret = aws secretsmanager get-secret-value --secret-id $masterArn `
+    --region $REGION --query SecretString --output text | ConvertFrom-Json
+$env:PGPASSWORD = $masterSecret.password
+$env:PGHOST     = (Get-Content .deploy/params.staging.local.json -Raw | ConvertFrom-Json).ExistingDbClusterEndpoint
+$env:PGPORT     = "5432"
+$env:PGUSER     = $masterSecret.username
+$env:PGDATABASE = "praj_staging"
+
+psql -At -c "SELECT rolname, rolcanlogin, rolsuper, rolbypassrls FROM pg_roles WHERE rolname IN ('praj_app','praj_migrator') ORDER BY rolname"
+psql -At -c "SELECT has_schema_privilege('praj_migrator','public','CREATE') AS mig_can_create, has_schema_privilege('praj_app','public','USAGE') AS app_can_select"
+psql -At -c "SELECT table_name FROM information_schema.tables WHERE table_schema='public' ORDER BY table_name"
+psql -At -c "SELECT version_num FROM public.alembic_version LIMIT 1" 2>&1
+$env:PGPASSWORD = ""
+```
+
+**Interpret A.3 + A.4 together:**
+- A.3 START count > 1 → CLI-retry race likely fired (DeployH-13 fix addresses it).
+- A.4 `mig_can_create = f` → praj_migrator lacks `CREATE` on public. Fix (one-off): as master, `GRANT CREATE ON SCHEMA public TO praj_migrator;` — do NOT re-run bootstrap.
+- A.4 `alembic_version` table missing AND A.3 shows no `alembic` log entries → the Lambda handler short-circuited before `command.upgrade` (migrations dir missing in container, or auth-gate rejected). Re-check `_migrate_auth_ok` flow + container contents.
+- A.4 `alembic_version` table missing AND A.3 shows `password authentication failed for user "praj_migrator"` → the Secrets Manager plaintext does not match pg_authid; skip to Phase C (rotate).
+- A.4 `alembic_version` has rows but < `0004_sweeper_privileged_rls` → a partial run; the DeployH-13 handler verification would catch this.
+
+**Phase B — Publish the DeployH-13 Lambda image to ECR.**
+
+```powershell
+# B.1 Confirm DeployH-13 is on your local HEAD (commit 199c819 or later).
+git log --oneline -5
+# Push the backlog so CI builds a new image.
+git push origin main
+# Watch the GitHub Actions `docker-build` job go green:
+#   https://github.com/<org>/<repo>/actions
+# Capture the new SHA once CI succeeds.
+$NEW_SHA = (git rev-parse HEAD)
+"NEW_SHA=$NEW_SHA"
+
+# B.2 Verify the new image is in ECR before proceeding.
+aws ecr describe-images --repository-name praj-staging-api `
+    --image-ids imageTag=$NEW_SHA --region $REGION `
+    --query 'imageDetails[0].{Pushed:imagePushedAt,Digest:imageDigest}' --output table
+# Alternative (if you cannot push to GitHub): build + push locally.
+# .\deploy.ps1 -Action package -ImageTag $NEW_SHA -AccountId $ACCOUNT_ID -Region $REGION
+```
+
+**Phase C — Rotate ONLY the praj_migrator password (surgical ALTER ROLE).**
+
+```powershell
+# C.1 Fresh plaintext + SCRAM verifier. Plaintext stays in-process.
+$buf = New-Object byte[] 32
+[System.Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($buf)
+$env:PRAJ_MIGRATOR_PLAINTEXT = [Convert]::ToBase64String($buf).TrimEnd('=').Replace('+','-').Replace('/','_')
+$env:PRAJ_MIGRATOR_PW        = & scripts/db/compute-scram-password.ps1 -PasswordFromEnv -EnvVarName PRAJ_MIGRATOR_PLAINTEXT
+"shape check: " + ($env:PRAJ_MIGRATOR_PW -match '^SCRAM-SHA-256\$[0-9]+:[A-Za-z0-9+/=]+\$[A-Za-z0-9+/=]+:[A-Za-z0-9+/=]+$')
+
+# C.2 Single ALTER ROLE, no bootstrap re-run. SCRAM reaches psql via
+#     stdin (\getenv) so the verifier never appears in argv. The best-
+#     effort SET log_statement=none suppresses capture in parameter-
+#     groups that force logging.
+$env:PGUSER     = $masterSecret.username
+$env:PGPASSWORD = $masterSecret.password   # still from Phase A
+$env:PGDATABASE = "postgres"
+
+$sql = @'
+DO $$
+BEGIN
+    BEGIN EXECUTE 'SET log_statement=''none''';
+    EXCEPTION WHEN insufficient_privilege THEN NULL;
+    END;
+END $$;
+\getenv pw PRAJ_MIGRATOR_PW
+ALTER ROLE praj_migrator WITH PASSWORD :'pw';
+'@
+$sql | psql -v ON_ERROR_STOP=1
+$env:PGPASSWORD = ""   # drop master creds immediately
+
+# C.3 Verify praj_migrator can authenticate with the NEW plaintext.
+$env:PGUSER = "praj_migrator"; $env:PGDATABASE = "praj_staging"
+$env:PGPASSWORD = $env:PRAJ_MIGRATOR_PLAINTEXT
+psql -At -c "SELECT current_user, has_schema_privilege('praj_migrator','public','CREATE')"
+# Expect: praj_migrator|t
+$env:PGPASSWORD = ""
+```
+
+**Phase D — Update Secrets Manager (no plaintext on argv or in logs).**
+
+```powershell
+# D.1 Write the new secret JSON to a tempfile (UTF-8 no-BOM); pass by
+#     file:// reference; zero + delete in finally.
+$tmp = New-TemporaryFile
+try {
+    $migPayload = @{
+        username = "praj_migrator"
+        password = $env:PRAJ_MIGRATOR_PLAINTEXT
+        engine   = "postgres"
+        host     = $env:PGHOST
+        port     = 5432
+        dbname   = "praj_staging"
+    } | ConvertTo-Json -Compress
+    $utf8NoBom = New-Object System.Text.UTF8Encoding $false
+    [System.IO.File]::WriteAllText($tmp.FullName, $migPayload, $utf8NoBom)
+    $migPayload = $null   # drop plaintext from PS heap immediately
+
+    $migArn = (Get-Content .deploy/secrets-arns.json -Raw | ConvertFrom-Json).MIGRATE_DB_SECRET_ARN
+    aws secretsmanager put-secret-value `
+        --secret-id $migArn `
+        --secret-string "file://$($tmp.FullName)" `
+        --region $REGION | Out-Null
+    "migrator secret rotated (no argv exposure)"
+}
+finally {
+    if (Test-Path $tmp.FullName) {
+        $zero = New-Object byte[] (Get-Item $tmp.FullName).Length
+        [System.IO.File]::WriteAllBytes($tmp.FullName, $zero)
+        Remove-Item $tmp.FullName -Force
+    }
+    $env:PRAJ_MIGRATOR_PLAINTEXT = ""
+    $env:PRAJ_MIGRATOR_PW = ""
+}
+
+# D.2 Round-trip the stored secret; password field is NOT selected.
+aws secretsmanager get-secret-value --secret-id $migArn --region $REGION `
+    --query SecretString --output text | ConvertFrom-Json |
+    Select-Object username, host, port, dbname, @{N='PwLen';E={$_.password.Length}}
+# Expect: username=praj_migrator, dbname=praj_staging, PwLen>=32
+```
+
+**Phase E — Deploy the DeployH-13 image via `-Resume` (no env-var mutation; existing variables preserved).**
+
+```powershell
+$ARTIFACT_BUCKET = "praj-staging-artifacts-$ACCOUNT_ID"
+
+.\deploy.ps1 -Action apply -ConfirmApply -Resume `
+    -ParamsPath .deploy/params.staging.local.json `
+    -ArtifactBucket $ARTIFACT_BUCKET `
+    -SkipPackage -ImageTag $NEW_SHA `
+    -AccountId $ACCOUNT_ID -Region $REGION
+```
+
+`-ImageTag $NEW_SHA` tells `deploy.ps1 Invoke-Apply` to `update-function-code` → `publish-version` → `update-alias :stage` → `update-alias :live`. The `publish-version` step inherently forces a cold start on the next invocation — no env-var touch. The runtime's PRAJ_DB_SECRET_ARN + PRAJ_JWT_SECRET_ARN + PRAJ_MIGRATE_TOKEN_ARN + every other variable is CFN-managed and preserved. The migrate invocation that follows runs under DeployH-13's `--cli-read-timeout 900 + AWS_MAX_ATTEMPTS=1` (no retries) + the handler's post-upgrade verification (returns structured error if `alembic_version` doesn't reach head).
+
+Expected tail on success:
+```
+INFO Apply: -Resume -- skipping change set execute + wait
+INFO Apply: update-function-code -> <ecr>/praj-staging-api:<NEW_SHA>
+INFO Apply: publish-version -> N
+INFO Apply: alias stage -> version N
+INFO Apply: alias live  -> version N
+INFO DbIngressAttach: rule already exists -- idempotent no-op
+INFO S3EndpointAttach: route table(s) already associated -- idempotent no-op
+INFO Migrations: lambda upgrade head OK (head=0004_sweeper_privileged_rls)
+INFO deploy.ps1 Action=apply complete
+```
+
+On handler-verified failure the migrate step throws with the structured detail from `.deploy/migrate-response.json`; paste that output for further triage.
+
+**Phase F — Confirm the migration landed (DB-side, not response-side).**
+
+```powershell
+$env:PGUSER = $masterSecret.username
+$env:PGPASSWORD = $masterSecret.password
+$env:PGDATABASE = "praj_staging"
+
+psql -At -c "SELECT version_num FROM public.alembic_version"
+# Expect: 0004_sweeper_privileged_rls
+
+psql -At -c "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema='public'"
+# Expect: >10 (ten tenant-scoped tables + alembic_version + a few indexes)
+
+psql -At -c "SELECT policyname FROM pg_policies WHERE tablename='documents'"
+# Expect: at least tenant_isolation_documents + sweeper_bypass
+
+$env:PGPASSWORD = ""
+
+.\deploy.ps1 -Action smoke `
+    -ParamsPath .deploy/params.staging.local.json `
+    -AccountId $ACCOUNT_ID -Region $REGION
+```
+
+**Not touched.** Architecture, Alembic migrations, IAM JSON files, production DB, CloudFormation template, Lambda env vars, any other role than praj_migrator. The DeployH-13 code commit `199c819` is unchanged; this entry corrects only the operator procedure.
+
 **Migrate-Lambda CLI retry race, log password leak, and silent-success handler (DeployH-13, 2026-11-30).** First post-DeployH-12 apply reported `Migrations: lambda upgrade head OK` yet `psql \d` on `praj_staging` showed no `public.alembic_version` table. Three interlocking root causes:
 
 **(a) AWS CLI retry race spawned concurrent Lambda invocations.** The default `--cli-read-timeout` is 60 s for sync Lambda invokes; `Invoke-Aws` defaults `AWS_MAX_ATTEMPTS=3`. A cold migrate Lambda doing VPC-endpoint-fronted Secrets Manager + KMS + Alembic reliably exceeds 60 s on first invoke — one observed cold run took 239.7 s. Each 60-s socket read timeout triggered a fresh `aws lambda invoke` under `botocore`'s retry fabric, so three concurrent Lambda invocations ran against the same DB. `alembic.command.upgrade("head")` has no advisory-lock discipline; the three invocations raced on `CREATE TABLE alembic_version` and some mix of rollbacks + lock contention left the DB without the alembic_version table at all. The one invocation whose CLI happened to still be listening at the socket return time reported success — a false signal.
