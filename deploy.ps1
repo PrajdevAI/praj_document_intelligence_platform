@@ -156,6 +156,17 @@ param(
     # -ImageTag <commit-sha>, deploy.ps1 only verifies the image exists
     # in ECR and then proceeds to CFN. No Docker daemon required.
     [switch] $SkipPackage,
+    # DeployH-12 (2026-11-30) — skip execute-change-set + wait + the
+    # change-set-must-be-AVAILABLE check inside Invoke-Apply, re-use
+    # the current stack's outputs, and run the remaining post-CFN
+    # steps (alias flip + DbIngressAttach + S3EndpointAttach +
+    # Invoke-Migrations). Use ONLY when the stack is already
+    # CREATE_COMPLETE / UPDATE_COMPLETE and a prior apply crashed
+    # between CFN success and the post-CFN steps -- for example on
+    # the pre-existing $outs undefined-variable bug (DeployH-12).
+    # -ConfirmApply is still required so the operator cannot resume
+    # by accident.
+    [switch] $Resume,
     # DeployH-3 (2026-11-29) — pre-existing S3 bucket for staging large
     # CloudFormation templates. Required when infra/cloudformation/main.yaml
     # exceeds the 51,200-byte inline limit (CFN hard cap for
@@ -936,21 +947,32 @@ function Invoke-Apply {
     if (-not $ConfirmApply) {
         throw "Apply: -ConfirmApply is required to execute the change set."
     }
-    if (-not (Test-Path $script:ChangeSetFile)) {
-        throw "Apply: $($script:ChangeSetFile) not found -- run -Action plan first."
+    # DeployH-12 (2026-11-30): -Resume path. The stack is already in a
+    # terminal CREATE_COMPLETE / UPDATE_COMPLETE state; skip the change
+    # set execution + wait + AVAILABLE check and jump directly to the
+    # post-CFN steps (outputs capture + alias flip). The caller then
+    # continues through Invoke-DbIngressAttach + Invoke-S3EndpointAttach
+    # + Invoke-Migrations.
+    if (-not $Resume) {
+        if (-not (Test-Path $script:ChangeSetFile)) {
+            throw "Apply: $($script:ChangeSetFile) not found -- run -Action plan first."
+        }
+        $fi = Get-Item $script:ChangeSetFile
+        $ageHours = ((Get-Date) - $fi.LastWriteTime).TotalHours
+        if ($ageHours -gt 24) {
+            throw "Apply: $($script:ChangeSetFile) is $([math]::Round($ageHours,1))h old -- refusing. Re-run -Action plan."
+        }
+        $csRec = Get-Content $script:ChangeSetFile -Raw | ConvertFrom-Json
+        $csName = $csRec.changeSetName
+        $csType = $csRec.changeSetType
     }
-    $fi = Get-Item $script:ChangeSetFile
-    $ageHours = ((Get-Date) - $fi.LastWriteTime).TotalHours
-    if ($ageHours -gt 24) {
-        throw "Apply: $($script:ChangeSetFile) is $([math]::Round($ageHours,1))h old -- refusing. Re-run -Action plan."
-    }
-    $csRec = Get-Content $script:ChangeSetFile -Raw | ConvertFrom-Json
-    $csName = $csRec.changeSetName
-    $csType = $csRec.changeSetType
 
     # B3: re-validate the change set is still executable. A stale or already-
     # consumed change set should be refused, and an empty change set is a
-    # clean exit 0.
+    # clean exit 0. Skipped entirely on -Resume (DeployH-12).
+    if ($Resume) {
+        Write-Log "Apply: -Resume -- skipping change set execute + wait, jumping to outputs capture + alias flip" 'INFO'
+    } else {
     $d = Invoke-Aws -Arguments @('cloudformation','describe-change-set','--change-set-name',$csName,'--stack-name',$StackName,'--region',$Region,'--output','json')
     $obj = $d.Stdout | ConvertFrom-Json
     # Trust the ARN recorded at plan time, not just the local file mtime.
@@ -998,6 +1020,7 @@ function Invoke-Apply {
         }
         throw "Apply: $waitCmd failed"
     }
+    }  # end of: if (-not $Resume) { ... } else { ... <normal apply body> }
 
     # Capture stack outputs — avoid JMESPath (see Preflight note) and
     # extract Stacks[0].Outputs in PowerShell. Downstream code reads
@@ -1027,7 +1050,19 @@ function Invoke-Apply {
     # (IntegrationUri: !Ref AppFunctionAlias → ...:function:<fn>:live), so
     # flipping the alias is sufficient; the integration URI itself does not
     # need re-POSTing.
-    $outputs = $outs.Stdout | ConvertFrom-Json
+    # DeployH-12 (2026-11-30): previous line read "$outs.Stdout" -- $outs
+    # was never defined in this function (the describe-stacks response is
+    # $dsRes/$dsObj above); $null.Stdout silently returned $null, then
+    # $null | ConvertFrom-Json returned $null, then $null | Where-Object
+    # threw "Cannot bind argument to parameter 'InputObject' because it
+    # is null." This bug was shielded by every prior apply failing at
+    # CFN before this line; it surfaced the first time CREATE_COMPLETE
+    # was reached. Reuse the already-computed $outputsArr from the
+    # describe-stacks round-trip above -- no extra I/O, no race.
+    $outputs = $outputsArr
+    if (-not $outputs -or @($outputs).Count -eq 0) {
+        throw "Apply: stack outputs are empty (describe-stacks returned no Outputs for $StackName)"
+    }
     $fnName = ($outputs | Where-Object { $_.OutputKey -eq 'FunctionName' }).OutputValue
     if ([string]::IsNullOrEmpty($fnName)) { throw "Apply: FunctionName missing from outputs" }
     $imageUri = "$($script:EcrRepo):$($script:ImageTag)"

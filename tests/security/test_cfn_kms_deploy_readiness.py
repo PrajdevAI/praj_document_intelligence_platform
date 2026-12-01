@@ -185,6 +185,66 @@ def test_s3_endpoint_route_table_attach_command_output_exists():
     )
 
 
+def test_deploy_ps1_invoke_apply_does_not_reference_undefined_outs_variable():
+    """DeployH-12: Invoke-Apply had the line `$outputs = $outs.Stdout |
+    ConvertFrom-Json` where `$outs` was never defined (describe-stacks
+    responses are $d / $ds / $dsRes / $dsObj in that function). PS 5.1
+    silently returns $null for property access on $null, then
+    `$null | Where-Object` throws "Cannot bind argument to parameter
+    'InputObject' because it is null." The bug was shielded by every
+    prior apply failing at CFN before reaching this line; the first
+    successful CFN apply crashed here.
+
+    Guard: $outs with a Stdout property reference must not re-appear
+    anywhere in deploy.ps1.
+    """
+    assert DEPLOY_PS1.is_file(), f"deploy.ps1 not found: {DEPLOY_PS1}"
+    text = DEPLOY_PS1.read_text(encoding="utf-8")
+    # The exact bug pattern. Allow the reference inside comments (we
+    # document the historical bug) by stripping comment lines first.
+    non_comment = "\n".join(
+        line for line in text.splitlines()
+        if not line.lstrip().startswith("#")
+    )
+    assert "$outs.Stdout" not in non_comment, (
+        "DeployH-12: deploy.ps1 references the undefined `$outs` "
+        "variable followed by `.Stdout`. The in-scope describe-stacks "
+        "responses are $d / $ds / $dsRes / $dsObj. Use $outputsArr "
+        "(already computed in Invoke-Apply) or re-read "
+        "$script:OutputsFile; do NOT reintroduce `$outs.Stdout`."
+    )
+
+
+def test_deploy_ps1_invoke_apply_supports_resume_switch():
+    """DeployH-12: the `-Resume` switch must stay declared so an
+    operator who hit the $outs crash (or any post-CFN crash) can
+    re-run `-Action apply -ConfirmApply -Resume` without
+    re-executing the already-consumed change set.
+    """
+    assert DEPLOY_PS1.is_file(), f"deploy.ps1 not found: {DEPLOY_PS1}"
+    text = DEPLOY_PS1.read_text(encoding="utf-8")
+    assert re.search(r"\[switch\]\s+\$Resume\b", text), (
+        "DeployH-12: -Resume switch must be declared on deploy.ps1's "
+        "param() block so operators can finish a post-CFN crashed "
+        "apply without re-executing the change set."
+    )
+    # The Invoke-Apply body must branch on $Resume to skip the
+    # change-set checks + execute-change-set + wait.
+    m = re.search(
+        r"function Invoke-Apply\s*\{(.*?)\n\}",
+        text,
+        flags=re.DOTALL,
+    )
+    assert m is not None, "Invoke-Apply function body not found"
+    body = m.group(1)
+    assert re.search(r"if\s*\(\s*-not\s+\$Resume\s*\)", body) or \
+           re.search(r"if\s*\(\s*\$Resume\s*\)", body), (
+        "DeployH-12: Invoke-Apply must contain an `if ($Resume)` / "
+        "`if (-not $Resume)` branch that skips execute-change-set + "
+        "wait when the stack is already CREATE_COMPLETE."
+    )
+
+
 def test_sfn_execution_role_depends_on_ingest_lambda_role():
     """DeployH-11: the SfnExecutionRole trust policy references
     IngestLambdaRole by LITERAL ARN (via !Sub, not !Ref/!GetAtt) --
