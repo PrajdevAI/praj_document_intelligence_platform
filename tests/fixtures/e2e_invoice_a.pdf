@@ -1,0 +1,62 @@
+%PDF-1.4
+%‚„œ”
+1 0 obj
+<< /Type /Catalog /Pages 2 0 R >>
+endobj
+2 0 obj
+<< /Type /Pages /Kids [3 0 R] /Count 1 >>
+endobj
+3 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>
+endobj
+4 0 obj
+<< /Length 1251 >>
+stream
+BT /F1 20 Tf 60 750 Td (INVOICE) Tj ET
+BT /F1 14 Tf 60 720 Td (Acme Widgets LLC) Tj ET
+BT /F1 10 Tf 60 705 Td (123 Main St) Tj ET
+BT /F1 10 Tf 60 692 Td (Springfield, IL 62701) Tj ET
+BT /F1 10 Tf 380 720 Td (Invoice #: INV-E2E-001) Tj ET
+BT /F1 10 Tf 380 705 Td (Date: 2026-12-01) Tj ET
+BT /F1 10 Tf 380 692 Td (Due Date: 2026-12-31) Tj ET
+BT /F1 10 Tf 60 630 Td (Bill To: Beta Corp) Tj ET
+BT /F1 10 Tf 60 540 Td (Description) Tj ET
+BT /F1 10 Tf 320 540 Td (Qty) Tj ET
+BT /F1 10 Tf 380 540 Td (Unit Price) Tj ET
+BT /F1 10 Tf 480 540 Td (Amount) Tj ET
+BT /F1 10 Tf 60 520 Td (Widget Model A) Tj ET
+BT /F1 10 Tf 320 520 Td (10) Tj ET
+BT /F1 10 Tf 380 520 Td (.00) Tj ET
+BT /F1 10 Tf 480 520 Td (.00) Tj ET
+BT /F1 10 Tf 60 505 Td (Widget Model B) Tj ET
+BT /F1 10 Tf 320 505 Td (5) Tj ET
+BT /F1 10 Tf 380 505 Td (.00) Tj ET
+BT /F1 10 Tf 480 505 Td (.00) Tj ET
+BT /F1 10 Tf 60 490 Td (Support \(1 hour\)) Tj ET
+BT /F1 10 Tf 320 490 Td (2) Tj ET
+BT /F1 10 Tf 380 490 Td (.00) Tj ET
+BT /F1 10 Tf 480 490 Td (.00) Tj ET
+BT /F1 10 Tf 380 440 Td (Subtotal:) Tj ET
+BT /F1 10 Tf 480 440 Td (.00) Tj ET
+BT /F1 10 Tf 380 425 Td (Tax \(7.25%\):) Tj ET
+BT /F1 10 Tf 480 425 Td (.25) Tj ET
+BT /F1 11 Tf 380 410 Td (Total Due:) Tj ET
+BT /F1 11 Tf 480 410 Td (.25) Tj ET
+endstream
+endobj
+5 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>
+endobj
+xref
+0 6
+0000000000 65535 f 
+0000000015 00000 n 
+0000000064 00000 n 
+0000000121 00000 n 
+0000000247 00000 n 
+0000001550 00000 n 
+trailer
+<< /Size 6 /Root 1 0 R >>
+startxref
+1647
+%%EOF

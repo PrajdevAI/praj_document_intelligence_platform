@@ -43,6 +43,13 @@
       }
     },
     {
+      "_comment": "DeployH-18 (2026-12-01): IngestLambda assumes SfnExecutionRole and calls states:StartExecution under the assumed credentials. Grant lives here, not on IngestLambdaRole. Literal ARN avoids the SfnExecutionRole<->DocumentPipeline CFN cycle.",
+      "Sid": "StartSelfExecutionDeployH18",
+      "Effect": "Allow",
+      "Action": "states:StartExecution",
+      "Resource": "arn:aws:states:{Region}:{AccountId}:stateMachine:praj-{Env}-document-pipeline"
+    },
+    {
       "Sid": "SendTaskResult",
       "Effect": "Allow",
       "Action": [

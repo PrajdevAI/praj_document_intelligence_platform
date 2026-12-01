@@ -1371,6 +1371,16 @@ Resources:
                 Condition:
                   StringEquals:
                     "s3:RequestObjectTag/prajai:tenant": "${aws:PrincipalTag/tenant_id}"
+              # DeployH-18 (2026-12-01): IngestLambda assumes this role and
+              # then calls states:StartExecution under the assumed credentials.
+              # The grant on IngestLambdaRole (line ~476) is inert for that
+              # call -- the active role is SfnExecutionRole, so the permission
+              # must live here. Same literal-ARN pattern as line ~1380 to
+              # avoid the SfnExecutionRole <-> DocumentPipeline CFN cycle.
+              - Sid: StartSelfExecutionDeployH18
+                Effect: Allow
+                Action: states:StartExecution
+                Resource: !Sub "arn:${AWS::Partition}:states:${AWS::Region}:${AWS::AccountId}:stateMachine:praj-${Env}-document-pipeline"
               - Sid: SendTaskResult
                 Effect: Allow
                 Action:

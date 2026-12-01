@@ -1,0 +1,15 @@
+﻿{
+    "match_rules":  {
+                        "invoice_date":  "contains",
+                        "total_due":  "contains",
+                        "vendor_name":  "contains",
+                        "invoice_number":  "contains"
+                    },
+    "fields":  {
+                   "invoice_date":  "2026-12-05",
+                   "total_due":  "1299.00",
+                   "vendor_name":  "Globex Fabrication Co",
+                   "invoice_number":  "INV-E2E-002"
+               },
+    "kind":  "invoice"
+}

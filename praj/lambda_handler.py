@@ -32,6 +32,15 @@ from mangum import Mangum
 from praj.access import app
 from praj.workflow import stage_dispatcher as _stage_dispatcher
 
+# DeployH-19 (2026-12-01): every stage module registers its handler via a
+# module-scope call (praj/workflow/stages/<name>.py bottom:
+# `register_stage(_STAGE, _handler)`). Before this import, dispatch()
+# raised `UnknownStageError: no handler for stage 'arrival'; registered: []`
+# on the first SFN invoke because the stages subpackage was never loaded.
+# Every stage module must remain boto3-lazy -- the cold-start regression
+# suite at tests/unit/test_lambda_cold_start.py enforces that invariant.
+from praj.workflow import stages as _stages  # noqa: F401 — side-effect: populates stage_dispatcher._REGISTRY
+
 _mangum = Mangum(app, lifespan="off")
 
 _STAGE_PREFIX = "stage:"
