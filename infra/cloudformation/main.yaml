@@ -474,7 +474,21 @@ Resources:
               - Effect: Allow
                 Action:
                   - states:StartExecution
-                Resource: !Ref DocumentPipeline
+                # DeployH-11 (2026-11-30): computed ARN instead of
+                # !Ref DocumentPipeline. The original !Ref was fine
+                # on its own, but once SfnExecutionRole gained
+                # DependsOn: IngestLambdaRole (needed to let IAM
+                # resolve the role's ARN in SfnExecutionRole's
+                # trust policy), the chain became:
+                #   SfnExecutionRole  ->  IngestLambdaRole (DependsOn)
+                #   IngestLambdaRole  ->  DocumentPipeline (!Ref)
+                #   DocumentPipeline  ->  SfnExecutionRole (RoleArn)
+                # -- a true CFN cycle. Breaking the IngestLambdaRole
+                # link via !Sub removes it (same technique used on
+                # AppFunction/LambdaExecutionRole in FP-C3). The
+                # StateMachineName is fixed at
+                # praj-${Env}-document-pipeline (see line ~1375).
+                Resource: !Sub "arn:${AWS::Partition}:states:${AWS::Region}:${AWS::AccountId}:stateMachine:praj-${Env}-document-pipeline"
               # Phase 9 (SEC-H4) — IngestLambda assumes SfnExecutionRole with
               # tenant_id as a (transitive) session tag, then starts the SFN
               # execution under that session. The session's aws:PrincipalTag
@@ -1256,6 +1270,25 @@ Resources:
   # resolve against a real principal tag rather than an empty one.
   SfnExecutionRole:
     Type: AWS::IAM::Role
+    # DeployH-11 (2026-11-30): the AssumeRolePolicyDocument below
+    # references praj-${Env}-ingest-lambda by LITERAL ARN (via !Sub,
+    # not !Ref/!GetAtt). The hardcoded form is intentional -- it
+    # breaks the mutual IAM reference that would otherwise be a true
+    # CFN circular dependency (IngestLambdaRole's inline policy at
+    # line ~488 grants sts:AssumeRole on this role; if both sides
+    # used !GetAtt, CFN would reject the template at parse time).
+    # But because the reference is a string, CFN does NOT infer a
+    # creation-order dependency and provisions both roles in
+    # parallel; IAM's CreateRole for SfnExecutionRole then validates
+    # the trust Principal before IngestLambdaRole is visible in the
+    # IAM data plane and raises:
+    #   Invalid principal in policy: "arn:aws:iam::<acct>:role/praj-staging-ingest-lambda"
+    # Explicit DependsOn restores the ordering without re-introducing
+    # the circular dep: CFN creates IngestLambdaRole first (whose own
+    # trust is the pure Service: lambda.amazonaws.com), then
+    # SfnExecutionRole whose trust can resolve the already-propagated
+    # IngestLambdaRole ARN.
+    DependsOn: IngestLambdaRole
     Properties:
       RoleName: !Sub "praj-${Env}-sfn-execution"
       AssumeRolePolicyDocument:

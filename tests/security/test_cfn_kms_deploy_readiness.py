@@ -185,6 +185,34 @@ def test_s3_endpoint_route_table_attach_command_output_exists():
     )
 
 
+def test_sfn_execution_role_depends_on_ingest_lambda_role():
+    """DeployH-11: the SfnExecutionRole trust policy references
+    IngestLambdaRole by LITERAL ARN (via !Sub, not !Ref/!GetAtt) --
+    an intentional workaround for a true CFN circular dependency
+    (IngestLambdaRole's inline policy grants assume-role on this
+    role). Because the reference is a string, CFN does not infer a
+    creation-order dependency; IAM's CreateRole for SfnExecutionRole
+    then rejects the trust policy with "Invalid principal" until
+    IngestLambdaRole propagates. The DependsOn restores the
+    ordering without re-introducing the circular dependency.
+    """
+    text = _template_text()
+    m = re.search(
+        r"^  SfnExecutionRole:\s*\n(.*?)^    Properties:",
+        text,
+        flags=re.MULTILINE | re.DOTALL,
+    )
+    assert m is not None, "SfnExecutionRole header block not found"
+    assert re.search(r"DependsOn:\s*IngestLambdaRole", m.group(1)), (
+        "DeployH-11: SfnExecutionRole must DependsOn: IngestLambdaRole. "
+        "The trust policy references the ingest-lambda role by "
+        "literal ARN via !Sub; without an explicit DependsOn, IAM "
+        "rejects CreateRole with 'Invalid principal in policy' "
+        "because IngestLambdaRole has not yet propagated to the "
+        "IAM data plane."
+    )
+
+
 def test_deploy_ps1_apply_sequences_network_config_before_migrations():
     """DeployH-10: in `deploy.ps1`, the 'apply' switch case must call
     Invoke-Apply -> Invoke-DbIngressAttach -> Invoke-S3EndpointAttach
