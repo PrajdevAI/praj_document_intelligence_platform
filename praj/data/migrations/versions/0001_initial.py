@@ -101,7 +101,7 @@ def upgrade() -> None:
         sa.Column("model_id", sa.String(128), nullable=False),
         sa.Column("prompt_version", sa.String(64), nullable=False),
         sa.Column("record", sa.JSON, nullable=False, server_default="{}"),
-        sa.Column("accepted", sa.Boolean, nullable=False, server_default=sa.text("0")),
+        sa.Column("accepted", sa.Boolean, nullable=False, server_default=sa.false()),
         sa.Column("created_at", sa.DateTime(timezone=True), nullable=False,
                   server_default=sa.func.now()),
     )
@@ -119,7 +119,7 @@ def upgrade() -> None:
         sa.Column("reviewer_id", sa.String(64), nullable=False),
         sa.Column("reviewer_role", sa.String(32), nullable=False),
         sa.Column("layout_fingerprint", sa.String(64), nullable=False),
-        sa.Column("uncalibrated", sa.Boolean, nullable=False, server_default=sa.text("0")),
+        sa.Column("uncalibrated", sa.Boolean, nullable=False, server_default=sa.false()),
         sa.Column("created_at", sa.DateTime(timezone=True), nullable=False,
                   server_default=sa.func.now()),
     )
