@@ -1047,7 +1047,11 @@ Resources:
   # prajai:tenant at the ingest trust-boundary.
   AppStageExecutionRole:
     Type: AWS::IAM::Role
-    DependsOn: LambdaExecutionRole
+    # DeployH-28 (2026-12-02) post-review note: explicit `DependsOn:
+    # LambdaExecutionRole` was removed per cfn-lint W3005. The trust
+    # policy below uses `!GetAtt LambdaExecutionRole.Arn`, which CFN
+    # treats as an implicit dependency -- LambdaExecutionRole is
+    # created first regardless. The explicit DependsOn was redundant.
     Properties:
       RoleName: !Sub "praj-${Env}-app-stage-execution"
       MaxSessionDuration: 3600
