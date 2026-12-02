@@ -123,9 +123,13 @@ def test_parse_async_calls_textract_and_writes_pending_checkpoint():
 
 
 def test_parse_async_missing_task_token_raises():
-    # H-conditional-required-scalars — dispatcher validator trips first
-    # because task_token is required when async_parse=True; the stage
-    # handler's own ValueError check is now a defence-in-depth backstop.
+    # DeployH-20 (2026-12-01): the dispatcher no longer trips this case --
+    # it moved the "required when async_parse=True" check out of
+    # validate_payload because IngestLambda sets async_parse=True on the
+    # initial payload, and every state before ParseAsync would have been
+    # rejected at the dispatcher boundary. The parse stage handler
+    # (parse.py:109-110) is now the single enforcement point and raises
+    # ValueError("async parse requires payload['task_token'] from SFN").
     from praj.workflow.stage_dispatcher import StagePayloadError
     with pytest.raises((ValueError, StagePayloadError), match="task_token"):
         dispatch(

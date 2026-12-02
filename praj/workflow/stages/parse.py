@@ -146,6 +146,17 @@ def _handler(payload: dict[str, Any], deps: Mapping[str, Any]) -> dict[str, Any]
     job_id = resp.get("JobId", "")
 
     if store is not None:
+        # DeployH-21 (2026-12-01): persist every StagePayload scalar the
+        # downstream Classify dispatcher-validator requires. ASL ParseAsync
+        # has `OutputPath: $.payload`, so the SFN state value after resume
+        # is whatever the completion handler sends in send_task_success --
+        # the full input payload is NOT merged. The completion handler
+        # must therefore rebuild a complete payload from this snapshot.
+        # Keys mirror _REQUIRED_SCALARS plus the H-conditional ones
+        # (source_uri, file_hash, recovery_attempted, non_human_attempts,
+        # async_parse, cost_ledger_ref). The flat tenant_id, document_id,
+        # kind keys stay at the top level for back-compat with the
+        # completion handler's existing JobTag parsing path.
         _checkpoint.write(
             store,
             bucket,
@@ -157,8 +168,21 @@ def _handler(payload: dict[str, Any], deps: Mapping[str, Any]) -> dict[str, Any]
                 "textract_job_id": job_id,
                 "tenant_id": tenant_id,
                 "document_id": document_id,
-                "kind": payload.get("kind"),
+                "kind": payload["kind"],
                 "started_at": datetime.now(UTC).isoformat(),
+                "payload_snapshot": {
+                    "document_id": document_id,
+                    "tenant_id": tenant_id,
+                    "schema_version": payload["schema_version"],
+                    "kind": payload["kind"],
+                    "attempt_no": payload["attempt_no"],
+                    "recovery_attempted": list(payload.get("recovery_attempted", [])),
+                    "non_human_attempts": int(payload.get("non_human_attempts", 0)),
+                    "source_uri": payload.get("source_uri"),
+                    "file_hash": payload.get("file_hash"),
+                    "async_parse": True,
+                    "cost_ledger_ref": payload.get("cost_ledger_ref"),
+                },
             },
         )
 

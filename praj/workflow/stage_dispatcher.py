@@ -144,12 +144,25 @@ def validate_payload(payload: Any) -> dict[str, Any]:
         v = payload.get(optional_str)
         if v is not None and (not isinstance(v, str) or not v):
             raise StagePayloadError(f"{optional_str} must be a non-empty string when present")
-    if payload.get("async_parse") is True:
-        tt = payload.get("task_token")
-        if not isinstance(tt, str) or not tt:
-            raise StagePayloadError(
-                "task_token is required when async_parse=True"
-            )
+    # DeployH-20 (2026-12-01): shape-only check on task_token.
+    #
+    # The earlier "required when async_parse=True" rule was wrong at scope.
+    # IngestLambda sets async_parse=True on the initial payload (X13), but
+    # SFN only injects task_token at the ParseAsync state via $$.Task.Token.
+    # Arrival (and every other non-parse stage) therefore runs with
+    # async_parse=True and no task_token -- the dispatcher rejected every
+    # pipeline at state 1 with StagePayloadError.
+    #
+    # Security is still enforced one level deeper, inside the parse stage
+    # itself (praj/workflow/stages/parse.py:_handler around line 108-110):
+    #   if async_parse: task_token = payload.get("task_token")
+    #                   if not task_token: raise ValueError("...")
+    # Textract.start_document_analysis can never fire without a real
+    # task token, and the dispatcher-level check added no defence the
+    # stage handler does not already provide.
+    tt = payload.get("task_token")
+    if tt is not None and (not isinstance(tt, str) or not tt):
+        raise StagePayloadError("task_token must be a non-empty string when present")
     return payload
 
 

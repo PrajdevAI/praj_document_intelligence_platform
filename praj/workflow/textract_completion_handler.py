@@ -40,11 +40,23 @@ def _get_clients() -> tuple[Any, Any, Any]:
 
     textract = boto3.client("textract")
     sfn = boto3.client("stepfunctions")
-    # S3-backed checkpoint store — importing here to avoid making boto3 a
-    # dev-time dependency of praj.workflow.
-    from ..io.checkpoints import S3CheckpointStore  # type: ignore
+    # DeployH-22 (2026-12-01): earlier import was `from ..io.checkpoints
+    # import S3CheckpointStore`, but praj/io/ has never existed -- the
+    # `# type: ignore` masked it in static analysis. The production
+    # Lambda runtime would hit ImportError on every real Textract SNS
+    # callback; tests masked this because they always inject
+    # `clients=(textract, sfn, store)` and never call _get_clients().
+    # The real store class lives in stage_deps as `_S3CheckpointStore`;
+    # aliased on import so the local name reads naturally.
+    from .stage_deps import _S3CheckpointStore as S3CheckpointStore
 
-    store = S3CheckpointStore(boto3.client("s3"))
+    # _S3CheckpointStore.__init__(self, s3, bucket) requires the bucket
+    # at construction time. The CFN env var is available on the real
+    # Lambda; the same env is also read below in handler().
+    store = S3CheckpointStore(
+        boto3.client("s3"),
+        bucket=os.environ.get("PRAJ_INGEST_BUCKET", "praj-ingest"),
+    )
     return textract, sfn, store
 
 
@@ -203,12 +215,27 @@ def _process_one(
             obj={"parser": "textract", "block_count": len(blocks), "blocks": blocks,
                  "async_parse": True},
         )
-        # H — SFN task result has a 262KB cap; blocks can be MBs. Send a
-        # slim payload referencing the checkpoint; the next stage reads
-        # full blocks on demand.
+        # DeployH-21 (2026-12-01): rebuild a FULL StagePayload from the
+        # snapshot the parse stage persisted, then overlay Textract-derived
+        # fields + stage_result. Rationale: ASL ParseAsync has
+        #   "ResultSelector": {"payload.$": "$"},
+        #   "OutputPath": "$.payload",
+        # so the next state (Classify) receives this task output verbatim
+        # as its state value -- the original input is NOT merged. Without
+        # the snapshot the next dispatcher validate_payload raises
+        # StagePayloadError: payload missing required scalars
+        # [schema_version, kind, attempt_no].
+        #
+        # H (262KB cap) is preserved: blocks are NOT in the output; only
+        # the checkpoint URI is. The snapshot carries scalars only.
+        snapshot = pending.get("payload_snapshot") or {}
         output_payload = {
-            "tenant_id": tenant_id,
-            "document_id": document_id,
+            # 1) full StagePayload scalars (tenant_id/document_id already
+            #    at top of snapshot; schema_version/kind/attempt_no are
+            #    required; recovery_attempted/non_human_attempts/async_parse
+            #    must survive the state transition).
+            **snapshot,
+            # 2) Textract-derived additions for downstream stages.
             "textract_job_id": job_id,
             "block_count": len(blocks),
             "checkpoint_uri": checkpoint_uri_written,
@@ -218,6 +245,27 @@ def _process_one(
                 "needs_human": False,
             },
         }
+        # Pre-DeployH-21 parse_pending records have no snapshot; emit the
+        # legacy slim shape so an in-flight pipeline that straddles the
+        # deploy still reaches a terminal state (will likely fail the
+        # next validator, but the SFN Catch will route to EnqueueReview
+        # rather than hang on the task token).
+        if not snapshot:
+            output_payload = {
+                "tenant_id": tenant_id,
+                "document_id": document_id,
+                "textract_job_id": job_id,
+                "block_count": len(blocks),
+                "checkpoint_uri": checkpoint_uri_written,
+                "stage_result": output_payload["stage_result"],
+            }
+        # DeployH-21 defence-in-depth: task_token is parse-stage-local and
+        # must NEVER appear in a post-parse SFN state value. Today the
+        # snapshot writer in parse.py does not include it; this pop makes
+        # the invariant unconditional against future snapshot mutations
+        # and against the stale-field class of bugs (SFN execution history
+        # is readable by any principal with states:GetExecutionHistory).
+        output_payload.pop("task_token", None)
         sent_ok = _safe_send_success(
             sfn, taskToken=task_token, output=json.dumps(output_payload)
         )
