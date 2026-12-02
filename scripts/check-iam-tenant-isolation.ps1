@@ -106,7 +106,8 @@ if ($id.Account -ne $ExpectedAccount) {
 }
 Write-Host "  OK: $($id.Arn)" -ForegroundColor Green
 
-$StageRoleArn       = "arn:aws:iam::${ExpectedAccount}:role/praj-${Env}-app-stage-execution"
+$StageRoleName      = "praj-${Env}-app-stage-execution"
+$StageRoleArn       = "arn:aws:iam::${ExpectedAccount}:role/$StageRoleName"
 $TextractPublishArn = "arn:aws:iam::${ExpectedAccount}:role/praj-${Env}-textract-publish"
 $IngestBucketArn    = "arn:aws:s3:::praj-${Env}-${ExpectedAccount}-ingest"
 
@@ -122,7 +123,62 @@ if (-not $LambdaRoleActual) {
     Write-Host "  cannot resolve LambdaExecutionRole ARN (list-roles)" -ForegroundColor Yellow
     throw "LambdaExecutionRole ARN not found"
 }
-Write-Host "  resolved LambdaExecutionRole: $LambdaRoleActual"
+Write-Host "  resolved LambdaExecutionRole:   $LambdaRoleActual"
+
+# Pre-flight on AppStageExecutionRole. Must exist AND carry the DeployH-28
+# inline policy (eight tenant-conditional Sids). This catches the failure
+# mode where the role exists but the inline policy was not attached by CFN
+# -- which manifests as POS-1/POS-2 implicitDeny and misleads the reviewer
+# into thinking the wrong role is being tested.
+$stageRoleGet = Script:Invoke-AwsJson -Label '0-get-stage-role' `
+    -Arguments @('--no-cli-pager','iam','get-role','--role-name',$StageRoleName,'--output','json')
+if (-not $stageRoleGet) {
+    Write-Host "  AppStageExecutionRole: NOT FOUND ($StageRoleName)" -ForegroundColor Red
+    Write-Host "  -> The stack has not applied DeployH-28 yet. Re-deploy with the" -ForegroundColor Yellow
+    Write-Host "     latest commit and verify role existence via 'iam get-role --role-name $StageRoleName'" -ForegroundColor Yellow
+    throw "AppStageExecutionRole missing"
+}
+Write-Host "  resolved AppStageExecutionRole: $($stageRoleGet.Role.Arn)"
+
+$stageInlineList = Script:Invoke-AwsJson -Label '0-list-stage-role-policies' `
+    -Arguments @('--no-cli-pager','iam','list-role-policies','--role-name',$StageRoleName,'--output','json')
+$inlineNames = @()
+if ($stageInlineList) { $inlineNames = @($stageInlineList.PolicyNames) }
+if ($inlineNames.Count -eq 0) {
+    Write-Host "  AppStageExecutionRole inline policies: <NONE>" -ForegroundColor Red
+    Write-Host "  -> CFN may have created the role but failed to attach its" -ForegroundColor Yellow
+    Write-Host "     inline policy; without the policy, simulate-principal-policy" -ForegroundColor Yellow
+    Write-Host "     returns implicitDeny on every positive S3 case. Check the" -ForegroundColor Yellow
+    Write-Host "     last CFN change-set for AppStageExecutionRole.Policies." -ForegroundColor Yellow
+    throw "AppStageExecutionRole has no inline policy"
+}
+Write-Host "  AppStageExecutionRole inline policies: $($inlineNames -join ', ')"
+
+# Confirm the policy has the DeployH-28 Sid set.
+$inlineDoc = Script:Invoke-AwsJson -Label '0-get-stage-role-policy' `
+    -Arguments @('--no-cli-pager','iam','get-role-policy',
+                 '--role-name',$StageRoleName,
+                 '--policy-name',$inlineNames[0],
+                 '--output','json')
+$expectedSids = @('S3ListBucketPrefixScoped','S3ReadTenantTagged',
+                  'S3WriteRequireTenantTag','BedrockInvokeTenantScoped',
+                  'KmsSignEvidencePack','KmsDataKey',
+                  'TextractAsyncParse','ComprehendDetectPii')
+$actualSids = @()
+if ($inlineDoc) {
+    foreach ($s in $inlineDoc.PolicyDocument.Statement) {
+        if ($s.Sid) { $actualSids += $s.Sid }
+    }
+}
+$missingSids = $expectedSids | Where-Object { $actualSids -notcontains $_ }
+if (@($missingSids).Count -gt 0) {
+    Write-Host "  AppStageExecutionRole inline policy missing Sids:" -ForegroundColor Red
+    Write-Host "    expected: $($expectedSids -join ', ')" -ForegroundColor Red
+    Write-Host "    actual:   $($actualSids -join ', ')" -ForegroundColor Red
+    Write-Host "    missing:  $($missingSids -join ', ')" -ForegroundColor Red
+    throw "AppStageExecutionRole inline policy incomplete"
+}
+Write-Host "  AppStageExecutionRole Sid set: 8/8 expected Sids present" -ForegroundColor Green
 Write-Host ""
 
 # ---------------------------------------------------------------- simulate helper
@@ -143,18 +199,55 @@ function Script:Simulate-Principal {
         '--resource-arns', $ResourceArn,
         '--output','json'
     )
+    # Shorthand context-entries format is fragile with context keys that
+    # contain slashes and colons (e.g. "s3:RequestObjectTag/prajai:tenant").
+    # Using one --context-entries flag per key with the shorthand form
+    # keyed on explicit ContextKeyName / ContextKeyValues / ContextKeyType
+    # tokens works reliably across CLI versions.
     foreach ($k in $Context.Keys) {
-        $simArgs += @('--context-entries', "ContextKeyName=$k,ContextKeyValues=$($Context[$k]),ContextKeyType=string")
+        $simArgs += @(
+            '--context-entries',
+            "ContextKeyName=$k,ContextKeyValues=$($Context[$k]),ContextKeyType=string"
+        )
     }
     $resp = Script:Invoke-AwsJson -Label $Label -Arguments $simArgs
-    if (-not $resp) { return @{ Label = $Label; Expected = $Expected; Actual = 'error'; Pass = $false } }
-    $decision = $resp.EvaluationResults[0].EvalDecision
+    # Short-name derived from the role ARN tail; shown in the result row
+    # so the operator can confirm which role each case actually tested.
+    $principalShort = ($PrincipalArn -split '/')[-1]
+    if (-not $resp) {
+        return @{
+            Label      = $Label
+            Expected   = $Expected
+            Actual     = 'error'
+            Pass       = $false
+            Principal  = $principalShort
+            Matched    = @()
+        }
+    }
+    $eval = $resp.EvaluationResults[0]
+    $decision = $eval.EvalDecision
     $pass = if ($Expected -eq 'allowed') {
         $decision -in @('allowed')
     } else {
         $decision -in @('explicitDeny','implicitDeny')
     }
-    return @{ Label = $Label; Expected = $Expected; Actual = $decision; Pass = $pass }
+    $matchedSids = @()
+    if ($eval.MatchedStatements) {
+        foreach ($m in $eval.MatchedStatements) {
+            # MatchedStatements items have SourcePolicyId + SourcePolicyType.
+            # When decision=implicitDeny the list is empty -- no statement
+            # matched the action/resource combo.
+            if ($m.SourcePolicyId) { $matchedSids += $m.SourcePolicyId }
+        }
+    }
+    return @{
+        Label      = $Label
+        Expected   = $Expected
+        Actual     = $decision
+        Pass       = $pass
+        Principal  = $principalShort
+        Matched    = $matchedSids
+    }
 }
 
 $results = @()
@@ -260,8 +353,29 @@ Write-Host "==[results]==" -ForegroundColor Cyan
 foreach ($r in $results) {
     $icon = if ($r.Pass) { 'PASS' } else { 'FAIL' }
     $color = if ($r.Pass) { 'Green' } else { 'Red' }
-    $line = "  [{0}] {1} expected={2} actual={3}" -f $icon, $r.Label.PadRight(32), $r.Expected.PadRight(8), $r.Actual
+    # Row carries the principal short-name so the operator can visually
+    # confirm each case tested the intended role (DeployH-28 post-review
+    # feedback: the earlier output had no visible role selection and the
+    # reviewer inferred the wrong role from implicitDeny outcomes).
+    $line = "  [{0}] {1} principal={2} expected={3} actual={4}" -f `
+        $icon, `
+        $r.Label.PadRight(32), `
+        $r.Principal.PadRight(36), `
+        $r.Expected.PadRight(8), `
+        $r.Actual
     Write-Host $line -ForegroundColor $color
+    # Diagnostic depth: for a failed positive case, surface the matched
+    # statement Sid set (empty => implicitDeny => no statement matched;
+    # typically means the inline policy was not attached or the context
+    # keys were not evaluated as expected).
+    if (-not $r.Pass -and $r.Expected -eq 'allowed') {
+        if (@($r.Matched).Count -eq 0) {
+            $matchedText = '(no MatchedStatements -- implicitDeny; check inline policy attachment and context keys)'
+        } else {
+            $matchedText = $r.Matched -join ', '
+        }
+        Write-Host "         matched: $matchedText" -ForegroundColor Yellow
+    }
 }
 
 $failCount = ($results | Where-Object { -not $_.Pass }).Count
