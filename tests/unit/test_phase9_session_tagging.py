@@ -117,7 +117,7 @@ def test_ingest_inline_calls_assume_role_with_tenant_tag(monkeypatch):
         event = {"Records": [{"body": {
             "Records": [{"s3": {
                 "bucket": {"name": "praj-dev-ingest"},
-                "object": {"key": "raw/t-alpha/doc.pdf"},
+                "object": {"key": "uploads/t-alpha/doc.pdf"},
             }}]
         }}]}
         result = mod_ns["handler"](event, None)
@@ -253,7 +253,7 @@ def test_ingest_inline_rejects_invalid_tenant_id_charset(monkeypatch):
         event = {"Records": [{"body": {
             "Records": [{"s3": {
                 "bucket": {"name": "praj-dev-ingest"},
-                "object": {"key": "raw/t-alpha/doc.pdf"},
+                "object": {"key": "uploads/t-alpha/doc.pdf"},
             }}]
         }}]}
         with pytest.raises(ValueError, match="invalid tenant_id"):

@@ -361,8 +361,27 @@ Resources:
               DaysAfterInitiation: 7
       NotificationConfiguration:
         QueueConfigurations:
+          # DeployH-29 (2026-12-02): Filter.S3Key.Rules scopes the
+          # notification to the uploads/ prefix. Pre-this, the
+          # notification fired on EVERY object creation in the bucket,
+          # including the pipeline's own checkpoint writes at
+          # checkpoints/<tenant>/<doc>/{arrival,parse,...}.json. Every
+          # stage write triggered a NEW IngestLambda invoke -> NEW SFN
+          # execution -> more writes -> exponential feedback loop. In
+          # staging 2026-12-02 this backed up the IngestQueue to 51,498
+          # messages before diagnose-e2e flagged it. The fix narrows
+          # the trigger to the one prefix operator uploads actually
+          # target. The IngestLambda handler also has a defense-in-
+          # depth `if not key.startswith("uploads/"): continue` guard
+          # so CFN drift or manual notification edits cannot re-open
+          # the loop.
           - Event: s3:ObjectCreated:*
             Queue: !GetAtt IngestQueue.Arn
+            Filter:
+              S3Key:
+                Rules:
+                  - Name: prefix
+                    Value: uploads/
       Tags:
         - Key: prajai:tenant
           Value: !Ref TenantId
@@ -668,6 +687,15 @@ Resources:
                   s3rec = body["Records"][0]["s3"] if "Records" in body else body
                   bucket = s3rec["bucket"]["name"]
                   key = s3rec["object"]["key"]
+                  # DeployH-29 (2026-12-02) defence-in-depth: S3 notification
+                  # is Filter-scoped to uploads/ in CFN. If that filter ever
+                  # drifts or is disabled manually, THIS guard still refuses
+                  # to process the pipeline's own checkpoint / evidence
+                  # writes. Without it, a feedback loop ran in staging that
+                  # produced 51K queued messages before being detected.
+                  if not key.startswith("uploads/"):
+                      print("ingest: skipping non-uploads key " + key)
+                      continue
                   tenant_id = None
                   document_id = uuid.uuid4().hex
                   try:
