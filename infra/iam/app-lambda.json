@@ -40,6 +40,7 @@
       ]
     },
     {
+      "_comment": "DeployH-27 (2026-12-02): condition value changed from ${aws:PrincipalTag/tenant_id} to {TenantId} placeholder. The Lambda runs under LambdaExecutionRole with no AssumeRole session tag (SFN invokes Lambda via lambda:invoke; the invoker session tag does NOT propagate). PrincipalTag was always empty, so every tagged PutObject failed. Each stack deploy is single-tenant-per-TenantId; matching against the deploy's TenantId is both correct and tighter. In-handler ensure_tenant_match remains the per-write enforcement.",
       "Sid": "S3WriteRequireTenantTag",
       "Effect": "Allow",
       "Action": [
@@ -52,18 +53,19 @@
       ],
       "Condition": {
         "StringEquals": {
-          "s3:RequestObjectTag/prajai:tenant": "${aws:PrincipalTag/tenant_id}"
+          "s3:RequestObjectTag/prajai:tenant": "{TenantId}"
         }
       }
     },
     {
+      "_comment": "DeployH-27 (2026-12-02): same PrincipalTag -> TenantId migration as S3WriteRequireTenantTag; same rationale.",
       "Sid": "BedrockInvokeTenantScoped",
       "Effect": "Allow",
       "Action": "bedrock:InvokeModel",
       "Resource": "arn:aws:bedrock:{Region}:{AccountId}:inference-profile/*",
       "Condition": {
         "StringEquals": {
-          "aws:ResourceTag/prajai:tenant": "${aws:PrincipalTag/tenant_id}"
+          "aws:ResourceTag/prajai:tenant": "{TenantId}"
         }
       }
     },

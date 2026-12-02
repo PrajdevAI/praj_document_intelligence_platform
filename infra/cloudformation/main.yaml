@@ -968,6 +968,23 @@ Resources:
               # S3 writes — require the tenant tag on the request itself.
               # This prevents a confused-deputy writing objects without a
               # tenant tag that later reads would then match loosely.
+              # DeployH-27 (2026-12-02): condition changed from
+              #   ${aws:PrincipalTag/tenant_id}
+              # to
+              #   !Ref TenantId
+              # because the Lambda runs under LambdaExecutionRole without
+              # an AssumeRole session tag (SFN invokes the Lambda via
+              # lambda:invoke; the invoker's session tag does NOT
+              # propagate to the Lambda's execution context). The
+              # PrincipalTag reference was therefore always empty for
+              # the Lambda and every tagged PutObject failed. Each
+              # stack deploy is single-tenant-per-TenantId; matching
+              # against !Ref TenantId is both correct and tighter
+              # (operator cannot accidentally write cross-tenant via
+              # this role). The in-handler ensure_tenant_match at
+              # praj/workflow/stages/_checkpoint.py:50 remains the
+              # per-write enforcement; this IAM condition is
+              # defence-in-depth.
               - Effect: Allow
                 Action:
                   - s3:PutObject
@@ -977,8 +994,12 @@ Resources:
                   - !Sub "${EvidenceBucket.Arn}/*"
                 Condition:
                   StringEquals:
-                    "s3:RequestObjectTag/prajai:tenant": "${aws:PrincipalTag/tenant_id}"
+                    "s3:RequestObjectTag/prajai:tenant": !Ref TenantId
               # Bedrock Converse / InvokeModel on tenant-tagged inference profiles.
+              # DeployH-27 (2026-12-02): same PrincipalTag → !Ref TenantId
+              # migration as the S3 Put above; same rationale. Without this
+              # the extract / recover stages would AccessDenied on the first
+              # Bedrock call under the Lambda's execution context.
               - Effect: Allow
                 Action:
                   - bedrock:InvokeModel
@@ -986,7 +1007,7 @@ Resources:
                   - !Sub "arn:aws:bedrock:${AWS::Region}:${AWS::AccountId}:inference-profile/*"
                 Condition:
                   StringEquals:
-                    "aws:ResourceTag/prajai:tenant": "${aws:PrincipalTag/tenant_id}"
+                    "aws:ResourceTag/prajai:tenant": !Ref TenantId
               # KMS sign/getpub on the evidence signing key; decrypt on the
               # symmetric CMK for secret + bucket data keys.
               - Effect: Allow

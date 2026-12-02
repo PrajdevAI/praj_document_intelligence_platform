@@ -485,6 +485,64 @@ def test_cfn_and_iam_mirror_s3_listbucket_includes_checkpoints_prefix():
     )
 
 
+def test_cfn_lambda_role_write_conditions_use_tenantid_not_principaltag():
+    """DeployH-27 (2026-12-02): staging surfaced an AccessDenied on
+    s3:PutObject at arrival._handler. Root cause: the LambdaExecutionRole
+    PutObject and BedrockInvokeModel conditions matched against
+    ${aws:PrincipalTag/tenant_id}, but the Lambda runs under its own
+    role (not via AssumeRole), so PrincipalTag was always empty -- every
+    tagged write failed. Fix: match against !Ref TenantId (the stack
+    is single-tenant-per-deploy). This guard prevents the dead
+    PrincipalTag reference from being reintroduced."""
+    tree = _cfn()
+    role_statements = (
+        tree["Resources"]["LambdaExecutionRole"]
+        ["Properties"]["Policies"][0]
+        ["PolicyDocument"]["Statement"]
+    )
+
+    s3_put_cond_value = None
+    bedrock_cond_value = None
+    for s in role_statements:
+        action = s.get("Action")
+        actions = action if isinstance(action, list) else [action]
+        if "s3:PutObject" in actions:
+            s3_put_cond_value = (
+                s.get("Condition", {})
+                .get("StringEquals", {})
+                .get("s3:RequestObjectTag/prajai:tenant")
+            )
+        if "bedrock:InvokeModel" in actions:
+            bedrock_cond_value = (
+                s.get("Condition", {})
+                .get("StringEquals", {})
+                .get("aws:ResourceTag/prajai:tenant")
+            )
+
+    assert s3_put_cond_value is not None, (
+        "LambdaExecutionRole missing s3:PutObject statement"
+    )
+    assert bedrock_cond_value is not None, (
+        "LambdaExecutionRole missing bedrock:InvokeModel statement"
+    )
+
+    # The YAML loader short-tag shim constructs !Ref as the scalar
+    # "TenantId". Reject any form of the old PrincipalTag reference.
+    for cond_name, cond_value in (
+        ("s3:PutObject", s3_put_cond_value),
+        ("bedrock:InvokeModel", bedrock_cond_value),
+    ):
+        assert "PrincipalTag" not in str(cond_value), (
+            f"DeployH-27: {cond_name} condition still references the dead "
+            f"${{aws:PrincipalTag/tenant_id}} -- Lambda execution context "
+            f"has no session tag. Got: {cond_value!r}"
+        )
+        assert "TenantId" in str(cond_value) or cond_value == "TenantId", (
+            f"DeployH-27: {cond_name} condition must reference !Ref TenantId; "
+            f"got {cond_value!r}"
+        )
+
+
 def test_build_deps_rejects_payload_without_tenant_id(monkeypatch):
     """R2 defence-in-depth: build_deps must refuse an empty tenant_id.
     dispatcher.validate_payload would normally reject the payload first,
