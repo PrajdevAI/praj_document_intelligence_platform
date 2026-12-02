@@ -233,15 +233,30 @@ def handler(event: Any, context: Any):
             # dispatcher). When boto3 isn't importable (dev runs), fall
             # back to passing no deps so the dispatcher still exercises
             # validation + handler wiring.
+            #
+            # DeployH-23 (2026-12-01): pre-this fix, a bare
+            #   except Exception: deps = None
+            # swallowed every build_deps failure (DB session open,
+            # Secrets Manager hydration, boto3 client init, schema
+            # registry lookup). Downstream stages then raised misleading
+            # errors like "textract_client missing in deps" when the
+            # real cause was an upstream exception. Operators chased
+            # shadows for sessions. Now: narrowed to ImportError only
+            # (the dev-run boto3-absent case the comment describes);
+            # every other exception propagates so (a) Lambda logs
+            # include the real stack trace, (b) SFN Catch sees the
+            # actual error type, (c) operators can triage from a
+            # position of knowledge.
             deps = None
             deps_cm = None
             if isinstance(payload, dict) and os.environ.get("AWS_EXECUTION_ENV"):
                 try:
                     from praj.workflow.stage_deps import build_deps
+                except ImportError:
+                    deps = None
+                else:
                     deps = build_deps(stage_name, payload)
                     deps_cm = deps.get("session_cm")
-                except Exception:  # noqa: BLE001 — never block on dep wiring
-                    deps = None
             try:
                 return _stage_dispatcher.dispatch(stage_name, payload, deps)
             finally:

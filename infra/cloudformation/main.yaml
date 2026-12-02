@@ -929,6 +929,23 @@ Resources:
                   - kms:Sign
                   - kms:GetPublicKey
                 Resource: !GetAtt TenantSigningKey.Arn
+              # DeployH-23 (2026-12-01): parse stage's async branch calls
+              # textract.start_document_analysis directly via boto3 (see
+              # praj/workflow/stages/parse.py). Pre-this the AppFunction
+              # role had no textract:* grant -- the first real async parse
+              # in staging AccessDenied'd. Textract has no resource-level
+              # permissions (per AWS IAM reference), so Resource: "*" is
+              # the tightest scope available; tenant isolation is enforced
+              # by the parse stage's in-handler ensure_tenant_match + the
+              # S3 object-tag conditions on reads and writes. The
+              # TextractPublishRole (line 1686) is the role Textract
+              # itself assumes to publish to SNS -- distinct from this
+              # grant.
+              - Effect: Allow
+                Action:
+                  - textract:StartDocumentAnalysis
+                  - textract:GetDocumentAnalysis
+                Resource: "*"
               # DeployH-9 (2026-11-30) — ExistingDbSecretArn is expected
               # to be encrypted either with aws/secretsmanager (AWS-managed
               # key; auto-delegated via IAM identity) OR with TenantKmsKey
@@ -1026,6 +1043,11 @@ Resources:
           PRAJ_TEXTRACT_TOPIC_ARN: !Ref TextractCompletionTopic
           PRAJ_TEXTRACT_ROLE_ARN: !GetAtt TextractPublishRole.Arn
           PRAJ_INGEST_BUCKET: !Ref IngestBucket
+          # DeployH-23 (2026-12-01): export_evidence stage reads the
+          # signing key ARN from this env to construct a KmsSigner.
+          # Pre-this the stage wrote unsigned evidence packs -- K1
+          # evidence-integrity contract was dead on prod.
+          PRAJ_KMS_SIGNER_KEY_ARN: !GetAtt TenantSigningKey.Arn
       LoggingConfig:
         LogFormat: JSON
         LogGroup: !Ref AppLogGroup

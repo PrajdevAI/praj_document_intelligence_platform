@@ -19,8 +19,12 @@ re-allocate them per invocation.
 """
 from __future__ import annotations
 
+import logging
+import os
 from functools import lru_cache
 from typing import Any
+
+_LOG = logging.getLogger(__name__)
 
 
 @lru_cache(maxsize=1)
@@ -45,6 +49,13 @@ def _sfn_client() -> Any:
 def _bedrock_client() -> Any:
     import boto3
     return boto3.client("bedrock-runtime")
+
+
+@lru_cache(maxsize=1)
+def _kms_client() -> Any:
+    """DeployH-23 — lazy KMS client for the export_evidence signer."""
+    import boto3
+    return boto3.client("kms")
 
 
 class _S3CheckpointStore:
@@ -138,4 +149,33 @@ def build_deps(stage_name: str, payload: dict[str, Any]) -> dict[str, Any]:
         deps["extractor"] = BedrockExtractor(_bedrock_client())
     if stage_name == "enqueue_review":
         deps["callback_token"] = payload.get("callback_token")
+    # DeployH-23 (2026-12-01): K1 evidence-pack signing. The export_evidence
+    # stage was shipping unsigned bundles because no signer was wired here;
+    # with PRAJ_KMS_SIGNER_KEY_ARN now populated by CFN (TenantSigningKey
+    # at main.yaml:277, RSA_2048 SIGN_VERIFY), construct the KmsSigner on
+    # demand. Falls through (no "signer" key in deps) when the ARN is
+    # unset -- the stage handler accepts both shapes.
+    if stage_name == "export_evidence":
+        key_arn = settings.kms_signer_key_arn
+        if key_arn:
+            from ..evidence.kms_signer import KmsSigner
+            deps["signer"] = KmsSigner(
+                client=_kms_client(),
+                key_id=key_arn,
+                algorithm=settings.kms_signer_algorithm,
+            )
+        elif os.environ.get("AWS_EXECUTION_ENV"):
+            # DeployH-23 ECC-review mitigation: emit a CloudWatch-visible
+            # warning when running inside Lambda (AWS_EXECUTION_ENV set)
+            # with no signer key configured. Without this, a misconfigured
+            # production deploy silently reverts to unsigned packs --
+            # indistinguishable from a dev run. An alarm on this message
+            # closes the K1 compliance gap at the monitoring layer.
+            _LOG.warning(
+                "k1_compliance_gap: export_evidence stage running without "
+                "a signer (PRAJ_KMS_SIGNER_KEY_ARN unset). Evidence packs "
+                "will be unsigned. This is intentional in dev but a "
+                "compliance incident in prod -- alarm on this log line.",
+                extra={"deployh": "23", "stage": stage_name},
+            )
     return deps

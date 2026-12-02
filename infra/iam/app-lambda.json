@@ -81,6 +81,16 @@
       }
     },
     {
+      "_comment": "DeployH-23 (2026-12-01): parse stage async branch calls textract.start_document_analysis via boto3. Textract has no resource-level permissions per the AWS IAM reference; Resource: * is the tightest scope available. Tenant isolation is enforced upstream by the parse stage's in-handler ensure_tenant_match and the S3 object-tag condition on checkpoint writes.",
+      "Sid": "TextractAsyncParse",
+      "Effect": "Allow",
+      "Action": [
+        "textract:StartDocumentAnalysis",
+        "textract:GetDocumentAnalysis"
+      ],
+      "Resource": "*"
+    },
+    {
       "Sid": "KmsDataKey",
       "Effect": "Allow",
       "Action": [

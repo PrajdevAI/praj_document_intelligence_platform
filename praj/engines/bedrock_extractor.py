@@ -34,9 +34,34 @@ from botocore.config import Config as BotoConfig
 from pydantic import BaseModel, Field, ValidationError, field_validator
 
 from ..config import Settings, get_settings
-from ..errors import ValidationFailed
+from ..errors import BedrockThrottled, ValidationFailed
 from .extraction import JOIN_RULES, ExtractionResult, Pointer, copy_value
 from .parsing import Block
+
+
+def _is_throttle(exc: Exception) -> bool:
+    """DeployH-23 — detect Bedrock throttling across botocore error shapes.
+
+    AWS surfaces throttling as:
+      - botocore ClientError with ``response.Error.Code`` in
+        {ThrottlingException, TooManyRequestsException,
+         ServiceUnavailableException, ProvisionedThroughputExceededException}.
+      - A typed exception class with one of the above names.
+    Match the stable ``response.Error.Code`` field first (opaque across
+    SDK versions) and fall back to the class name.
+    """
+    err = getattr(exc, "response", None)
+    _codes = {
+        "ThrottlingException",
+        "TooManyRequestsException",
+        "ServiceUnavailableException",
+        "ProvisionedThroughputExceededException",
+    }
+    if isinstance(err, dict):
+        code = (err.get("Error") or {}).get("Code", "")
+        if code in _codes:
+            return True
+    return type(exc).__name__ in _codes | {"ThrottledException"}
 
 _LOG = logging.getLogger(__name__)
 
@@ -223,6 +248,16 @@ class BedrockExtractor:
         self.output_tokens = tokens_out
 
         if parsed is None:
+            # DeployH-23: classify the exhaustion cause so the ASL Retry
+            # block can fire correctly. ThrottlingException exhausted =>
+            # BedrockThrottled (ASL retries 3x with 5s backoff); every
+            # other exhaustion stays ValidationFailed (recovery ladder
+            # then picks it up).
+            if last_error is not None and _is_throttle(last_error):
+                raise BedrockThrottled(
+                    f"bedrock throttled across {attempts} attempts: "
+                    f"{type(last_error).__name__}"
+                ) from last_error
             raise ValidationFailed(
                 f"bedrock extractor exhausted {attempts} attempts: {last_error!r}"
             )

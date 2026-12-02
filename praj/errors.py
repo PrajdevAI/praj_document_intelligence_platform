@@ -64,6 +64,20 @@ class ParseFailed(PrajError):
     and routes to EnqueueReview with reason=parse_failed)."""
 
 
+class BedrockThrottled(PrajError):
+    """DeployH-23 — Bedrock Converse / InvokeModel returned ThrottlingException.
+
+    The ASL Extract state has a Retry block for ``Praj.BedrockThrottled``
+    (``intervalSeconds=5, maxAttempts=3, backoffRate=2.0``). The extractor
+    raises this instead of letting the raw botocore error propagate so
+    the SFN-side retry can fire after botocore's own 3-attempt standard
+    retry chain is exhausted. The Lambda-to-SFN error-type mapping that
+    would make ``Praj.BedrockThrottled`` actually match this class is a
+    separate open item; raising a typed exception clarifies intent today
+    and sets up the eventual wire-up.
+    """
+
+
 class NeedsHuman(PrajError):
     """C4 — recover ladder exhausted; the document needs human review."""
 

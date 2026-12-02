@@ -68,20 +68,46 @@ def _handler(payload: dict[str, Any], deps: Mapping[str, Any]) -> dict[str, Any]
         document_id=doc.id, stage="extract",
     ) or {}
 
+    pack = {
+        "document_id": doc.id,
+        "tenant_id": doc.tenant_id,
+        "schema_version": doc.schema_version,
+        "values": src.get("values", {}),
+        "pointers": src.get("pointers", {}),
+        "exported_from": "recover" if "strategy" in src else "extract",
+    }
+
+    # DeployH-23 (2026-12-01): K1 evidence-integrity signing. Pre-this,
+    # export_evidence wrote an unsigned pack -- the K1 contract was
+    # effectively dead on prod. Now, when build_deps wires a KmsSigner
+    # (production: PRAJ_KMS_SIGNER_KEY_ARN resolves to TenantSigningKey's
+    # ARN), compute canonical_json over the unsigned pack and attach a
+    # signature sub-dict. Shape matches praj.evidence.build_pack's
+    # signature.json -- verifiable offline by praj-verify with the
+    # public key from kms:GetPublicKey (or a local PEM). When no
+    # signer is wired (dev runs + existing phase-5 unit tests), fall
+    # through unsigned -- same bundle shape as pre-DeployH-23.
+    signer = deps.get("signer")
+    if signer is not None:
+        from ...evidence import canonical_json, sha256_hex
+        body = canonical_json(pack)
+        signature_bytes = signer.sign(body)
+        pack["signature"] = {
+            "algorithm": getattr(signer, "algorithm", "RSASSA_PSS_SHA_256"),
+            "key_id": getattr(signer, "key_id", ""),
+            "signature_hex": signature_bytes.hex(),
+            "body_sha256": sha256_hex(body),
+        }
+
     _checkpoint.write(
         store, bucket, tenant_id=doc.tenant_id,
         document_id=doc.id, stage=_STAGE,
-        obj={
-            "document_id": doc.id,
-            "tenant_id": doc.tenant_id,
-            "schema_version": doc.schema_version,
-            "values": src.get("values", {}),
-            "pointers": src.get("pointers", {}),
-            "exported_from": "recover" if "strategy" in src else "extract",
-        },
+        obj=pack,
     )
     payload["stage_result"] = {
-        "status": "ok", "detail": "exported", "needs_human": False,
+        "status": "ok",
+        "detail": "exported" if signer is None else "exported (signed)",
+        "needs_human": False,
     }
     return payload
 
