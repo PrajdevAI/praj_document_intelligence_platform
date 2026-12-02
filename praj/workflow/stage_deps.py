@@ -270,6 +270,15 @@ def build_deps(stage_name: str, payload: dict[str, Any]) -> dict[str, Any]:
         "ledger_store": S3LedgerStore(s3),
         "ingest_bucket": settings.ingest_bucket,
         "schema": schema,
+        # DeployH-30 (2026-12-02): arrival.py:_handler guards both the
+        # dedupe lookup and the Document insert on
+        #     if session is not None and file_hash:
+        # Pre-fix this key was absent from deps -- the guard always
+        # failed, Document was never inserted, and every downstream
+        # stage that called DocumentRepo(session).get(doc_id) raised
+        # ValueError: document ... not found. file_hash arrives on the
+        # payload from IngestLambda (X13 ingest-boundary compute).
+        "file_hash": payload.get("file_hash"),
     }
 
     if stage_name == "parse":

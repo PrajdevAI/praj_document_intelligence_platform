@@ -123,11 +123,16 @@ def _handler(payload: dict[str, Any], deps: Mapping[str, Any]) -> dict[str, Any]
             "S3Bucket": bucket,
             "S3KeyPrefix": output_prefix,
         },
-        # ClientRequestToken is the idempotency key — Textract will dedupe
-        # retries with the same token within the same 5-minute window.
-        # shortcut: use the SFN task token directly; upgrade if we ever want
-        # a non-SFN idempotency key (e.g. SQS-driven re-runs).
-        "ClientRequestToken": task_token[:64],
+        # DeployH-30 (2026-12-02): ClientRequestToken must match the
+        # Textract regex ^[a-zA-Z0-9-_]+$. Prior code used task_token[:64]
+        # but SFN task tokens are base64-encoded and contain `+`, `/`, `=`
+        # which botocore's client-side validator rejects with
+        # ParamValidationError before the HTTP call is made. Use the
+        # document_id uuid hex: 32 chars of [0-9a-f], within Textract's
+        # 64-char limit, deterministic per document (SFN retries inside
+        # the 5-minute idempotency window get the same Textract JobId --
+        # also saves cost on retries).
+        "ClientRequestToken": payload["document_id"],
     }
     # H — wrap the AWS call; re-raise as Praj.ParseFailed so the ASL's
     # ParseAsync Catch routes correctly. Only the AWS error code (not the
