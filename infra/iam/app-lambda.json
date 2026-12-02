@@ -1,6 +1,6 @@
 {
   "Version": "2012-10-17",
-  "_comment": "Least-privilege policy for the application Lambda (FastAPI + SFN stage dispatcher). Mirrors the inline Policies block under LambdaExecutionRole in infra/cloudformation/main.yaml for parity so an operator can audit the two side-by-side. Template placeholders {Env}, {AccountId}, {Region} are substituted at deploy time; states:SendTaskSuccess|Failure is included because the reviewer-resolve endpoint and the enqueue_review stage both drive SFN callbacks on this role.",
+  "_comment": "Least-privilege policy for the application Lambda (FastAPI + SFN stage dispatcher). Mirrors the inline Policies block under LambdaExecutionRole in infra/cloudformation/main.yaml for parity so an operator can audit the two side-by-side. Template placeholders {Env}, {AccountId}, {Region} are substituted at deploy time. DeployH-28 (2026-12-02): tenant-conditional S3/Bedrock/Textract/Comprehend/KMS-Sign perms moved OUT of this role and INTO AppStageExecutionRole (see infra/iam/app-stage-execution.json), which this role assumes with a tenant_id session tag per stage invoke. Kept here: secrets bootstrap, LogGroup write, SFN control-plane StartExecution and (Resource=*) callback actions, CloudWatch metrics, sts:AssumeRole on the stage role, and iam:PassRole on TextractPublishRole.",
   "Statement": [
     {
       "Sid": "SecretsManagerReadScopedSecrets",
@@ -13,100 +13,34 @@
       ]
     },
     {
-      "_comment": "DeployH-26 (2026-12-01): checkpoints/* added so S3 returns NoSuchKey (not AccessDenied) when S3LedgerStore.load GETs the cost-ledger key on the first stage invocation. Mirrors infra/cloudformation/main.yaml LambdaExecutionRole inline.",
-      "Sid": "S3ListBucketPrefixScoped",
+      "_comment": "DeployH-28 (2026-12-02): stage_deps.build_deps calls sts:AssumeRole on the stage role with tenant_id as a session tag. Tag keys limited to exactly 'tenant_id' (ForAllValues:StringEquals on sts:TagKeys) and value must be non-empty (StringLike aws:RequestTag/tenant_id). The target role's trust policy applies an identical restriction. Together: the only session this role can ever produce has one tag named tenant_id with a non-empty value.",
+      "Sid": "StsAssumeStageRoleWithTenantTag",
       "Effect": "Allow",
-      "Action": "s3:ListBucket",
-      "Resource": [
-        "arn:aws:s3:::praj-{Env}-{AccountId}-ingest",
-        "arn:aws:s3:::praj-{Env}-{AccountId}-evidence"
+      "Action": [
+        "sts:AssumeRole",
+        "sts:TagSession"
       ],
+      "Resource": "arn:aws:iam::{AccountId}:role/praj-{Env}-app-stage-execution",
       "Condition": {
+        "ForAllValues:StringEquals": {
+          "sts:TagKeys": ["tenant_id"]
+        },
         "StringLike": {
-          "s3:prefix": ["raw/*", "evidence/*", "checkpoints/*"]
+          "aws:RequestTag/tenant_id": "*"
         }
       }
     },
     {
-      "Sid": "S3ReadTenantTagged",
+      "_comment": "DeployH-28 (2026-12-02): iam:PassRole on TextractPublishRole. Textract assumes this role to post async-parse completion events to SNS when the Lambda calls start_document_analysis with NotificationChannel.RoleArn. iam:PassedToService condition restricts the pass to the textract service principal only.",
+      "Sid": "IamPassTextractPublishRole",
       "Effect": "Allow",
-      "Action": [
-        "s3:GetObject",
-        "s3:GetObjectTagging"
-      ],
-      "Resource": [
-        "arn:aws:s3:::praj-{Env}-{AccountId}-ingest/*",
-        "arn:aws:s3:::praj-{Env}-{AccountId}-evidence/*"
-      ]
-    },
-    {
-      "_comment": "DeployH-27 (2026-12-02): condition value changed from ${aws:PrincipalTag/tenant_id} to {TenantId} placeholder. The Lambda runs under LambdaExecutionRole with no AssumeRole session tag (SFN invokes Lambda via lambda:invoke; the invoker session tag does NOT propagate). PrincipalTag was always empty, so every tagged PutObject failed. Each stack deploy is single-tenant-per-TenantId; matching against the deploy's TenantId is both correct and tighter. In-handler ensure_tenant_match remains the per-write enforcement.",
-      "Sid": "S3WriteRequireTenantTag",
-      "Effect": "Allow",
-      "Action": [
-        "s3:PutObject",
-        "s3:PutObjectTagging"
-      ],
-      "Resource": [
-        "arn:aws:s3:::praj-{Env}-{AccountId}-ingest/*",
-        "arn:aws:s3:::praj-{Env}-{AccountId}-evidence/*"
-      ],
+      "Action": "iam:PassRole",
+      "Resource": "arn:aws:iam::{AccountId}:role/praj-{Env}-textract-publish",
       "Condition": {
         "StringEquals": {
-          "s3:RequestObjectTag/prajai:tenant": "{TenantId}"
+          "iam:PassedToService": "textract.amazonaws.com"
         }
       }
-    },
-    {
-      "_comment": "DeployH-27 (2026-12-02): same PrincipalTag -> TenantId migration as S3WriteRequireTenantTag; same rationale.",
-      "Sid": "BedrockInvokeTenantScoped",
-      "Effect": "Allow",
-      "Action": "bedrock:InvokeModel",
-      "Resource": "arn:aws:bedrock:{Region}:{AccountId}:inference-profile/*",
-      "Condition": {
-        "StringEquals": {
-          "aws:ResourceTag/prajai:tenant": "{TenantId}"
-        }
-      }
-    },
-    {
-      "Sid": "KmsSignEvidencePack",
-      "Effect": "Allow",
-      "Action": [
-        "kms:Sign",
-        "kms:GetPublicKey"
-      ],
-      "Resource": "arn:aws:kms:{Region}:{AccountId}:key/*",
-      "Condition": {
-        "StringEquals": {
-          "aws:ResourceTag/prajai:purpose": "evidence-sign"
-        }
-      }
-    },
-    {
-      "_comment": "DeployH-23 (2026-12-01): parse stage async branch calls textract.start_document_analysis via boto3. Textract has no resource-level permissions per the AWS IAM reference; Resource: * is the tightest scope available. Tenant isolation is enforced upstream by the parse stage's in-handler ensure_tenant_match and the S3 object-tag condition on checkpoint writes.",
-      "Sid": "TextractAsyncParse",
-      "Effect": "Allow",
-      "Action": [
-        "textract:StartDocumentAnalysis",
-        "textract:GetDocumentAnalysis"
-      ],
-      "Resource": "*"
-    },
-    {
-      "Sid": "KmsDataKey",
-      "Effect": "Allow",
-      "Action": [
-        "kms:Decrypt",
-        "kms:GenerateDataKey"
-      ],
-      "Resource": "arn:aws:kms:{Region}:{AccountId}:key/*"
-    },
-    {
-      "Sid": "ComprehendDetectPii",
-      "Effect": "Allow",
-      "Action": "comprehend:DetectPiiEntities",
-      "Resource": "*"
     },
     {
       "Sid": "CloudWatchMetricsNamespaceScoped",
@@ -129,15 +63,21 @@
       "Resource": "arn:aws:logs:{Region}:{AccountId}:log-group:/aws/lambda/praj-{Env}-app:*"
     },
     {
-      "Sid": "StepFunctionsStartAndCallback",
-      "_comment": "H — StartExecution is the FastAPI upload path; SendTaskSuccess/Failure is the reviewer-resolve endpoint and the enqueue_review stage. Scoped to the one pipeline SM ARN.",
+      "_comment": "DeployH-28 (2026-12-02): StartExecution scoped to the one pipeline SM. SendTaskSuccess/Failure/Heartbeat split off into a separate statement with Resource: * per the AWS IAM reference -- task-token actions do NOT support resource-level permissions, so a state-machine ARN there caused AccessDenied on the reviewer-callback path.",
+      "Sid": "StepFunctionsStartExecution",
+      "Effect": "Allow",
+      "Action": "states:StartExecution",
+      "Resource": "arn:aws:states:{Region}:{AccountId}:stateMachine:praj-{Env}-document-pipeline"
+    },
+    {
+      "Sid": "StepFunctionsTaskTokenCallbacks",
       "Effect": "Allow",
       "Action": [
-        "states:StartExecution",
         "states:SendTaskSuccess",
-        "states:SendTaskFailure"
+        "states:SendTaskFailure",
+        "states:SendTaskHeartbeat"
       ],
-      "Resource": "arn:aws:states:{Region}:{AccountId}:stateMachine:praj-{Env}-document-pipeline"
+      "Resource": "*"
     }
   ]
 }

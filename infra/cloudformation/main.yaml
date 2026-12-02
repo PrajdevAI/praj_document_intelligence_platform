@@ -954,101 +954,49 @@ Resources:
                       - "raw/*"
                       - "evidence/*"
                       - "checkpoints/*"
-              # S3 reads — scoped to tenant-tagged objects when tags are
-              # present. Objects without the tag fall through to the
-              # bucket+KMS+prefix isolation; the app is responsible for
-              # tagging on PutObject (see PutObjectTagging below).
+              # DeployH-28 (2026-12-02): tenant-conditional S3/Bedrock/
+              # Textract/Comprehend/KMS-Sign perms moved OUT of this role
+              # into AppStageExecutionRole, which this role assumes with
+              # a tenant_id session tag per stage invoke. The move
+              # realigns IAM with the multi-tenant architecture (Lambda's
+              # own execution context has no session tag; AssumeRole
+              # populates aws:PrincipalTag/tenant_id so the tag-conditional
+              # checks in AppStageExecutionRole can actually fire). Keep
+              # here: secrets bootstrap, LogGroup write, control-plane
+              # states:StartExecution, CloudWatch metrics, the new
+              # AssumeRole/TagSession on AppStageExecutionRole, and
+              # iam:PassRole on TextractPublishRole (Textract assumes
+              # that role when the Lambda calls start_document_analysis
+              # with a NotificationChannel). SFN callback actions
+              # (states:SendTaskSuccess/Failure) are rewritten to
+              # Resource: "*" per AWS docs -- task-token actions do NOT
+              # support resource-level permissions, so a state-machine
+              # ARN there caused AccessDenied in the reviewer-callback
+              # path.
               - Effect: Allow
                 Action:
-                  - s3:GetObject
-                  - s3:GetObjectTagging
-                Resource:
-                  - !Sub "${IngestBucket.Arn}/*"
-                  - !Sub "${EvidenceBucket.Arn}/*"
-              # S3 writes — require the tenant tag on the request itself.
-              # This prevents a confused-deputy writing objects without a
-              # tenant tag that later reads would then match loosely.
-              # DeployH-27 (2026-12-02): condition changed from
-              #   ${aws:PrincipalTag/tenant_id}
-              # to
-              #   !Ref TenantId
-              # because the Lambda runs under LambdaExecutionRole without
-              # an AssumeRole session tag (SFN invokes the Lambda via
-              # lambda:invoke; the invoker's session tag does NOT
-              # propagate to the Lambda's execution context). The
-              # PrincipalTag reference was therefore always empty for
-              # the Lambda and every tagged PutObject failed. Each
-              # stack deploy is single-tenant-per-TenantId; matching
-              # against !Ref TenantId is both correct and tighter
-              # (operator cannot accidentally write cross-tenant via
-              # this role). The in-handler ensure_tenant_match at
-              # praj/workflow/stages/_checkpoint.py:50 remains the
-              # per-write enforcement; this IAM condition is
-              # defence-in-depth.
+                  - sts:AssumeRole
+                  - sts:TagSession
+                # Literal ARN avoids the CFN circular dep between
+                # LambdaExecutionRole and AppStageExecutionRole (same
+                # technique as DeployH-11 SfnExecutionRole trust).
+                Resource: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/praj-${Env}-app-stage-execution"
+                Condition:
+                  ForAllValues:StringEquals:
+                    sts:TagKeys: ["tenant_id"]
+                  StringLike:
+                    aws:RequestTag/tenant_id: "*"
+              # iam:PassRole on TextractPublishRole: Textract assumes
+              # the publish role to post async-parse completion events
+              # to SNS. Without this grant on the caller role, the
+              # start_document_analysis call fails with
+              # "User is not authorized to perform: iam:PassRole".
               - Effect: Allow
-                Action:
-                  - s3:PutObject
-                  - s3:PutObjectTagging
-                Resource:
-                  - !Sub "${IngestBucket.Arn}/*"
-                  - !Sub "${EvidenceBucket.Arn}/*"
+                Action: iam:PassRole
+                Resource: !GetAtt TextractPublishRole.Arn
                 Condition:
                   StringEquals:
-                    "s3:RequestObjectTag/prajai:tenant": !Ref TenantId
-              # Bedrock Converse / InvokeModel on tenant-tagged inference profiles.
-              # DeployH-27 (2026-12-02): same PrincipalTag → !Ref TenantId
-              # migration as the S3 Put above; same rationale. Without this
-              # the extract / recover stages would AccessDenied on the first
-              # Bedrock call under the Lambda's execution context.
-              - Effect: Allow
-                Action:
-                  - bedrock:InvokeModel
-                Resource:
-                  - !Sub "arn:aws:bedrock:${AWS::Region}:${AWS::AccountId}:inference-profile/*"
-                Condition:
-                  StringEquals:
-                    "aws:ResourceTag/prajai:tenant": !Ref TenantId
-              # KMS sign/getpub on the evidence signing key; decrypt on the
-              # symmetric CMK for secret + bucket data keys.
-              - Effect: Allow
-                Action:
-                  - kms:Sign
-                  - kms:GetPublicKey
-                Resource: !GetAtt TenantSigningKey.Arn
-              # DeployH-23 (2026-12-01): parse stage's async branch calls
-              # textract.start_document_analysis directly via boto3 (see
-              # praj/workflow/stages/parse.py). Pre-this the AppFunction
-              # role had no textract:* grant -- the first real async parse
-              # in staging AccessDenied'd. Textract has no resource-level
-              # permissions (per AWS IAM reference), so Resource: "*" is
-              # the tightest scope available; tenant isolation is enforced
-              # by the parse stage's in-handler ensure_tenant_match + the
-              # S3 object-tag conditions on reads and writes. The
-              # TextractPublishRole (line 1686) is the role Textract
-              # itself assumes to publish to SNS -- distinct from this
-              # grant.
-              - Effect: Allow
-                Action:
-                  - textract:StartDocumentAnalysis
-                  - textract:GetDocumentAnalysis
-                Resource: "*"
-              # DeployH-9 (2026-11-30) — ExistingDbSecretArn is expected
-              # to be encrypted either with aws/secretsmanager (AWS-managed
-              # key; auto-delegated via IAM identity) OR with TenantKmsKey
-              # (granted below). If the operator re-keys the secret to a
-              # different CMK, add that CMK's ARN to this Resource list;
-              # the Lambda cold-start secret-fetch will otherwise fail
-              # with kms:Decrypt AccessDeniedException. The runtime path
-              # never touches MigrateDbSecretArn (M-2 isolation).
-              - Effect: Allow
-                Action:
-                  - kms:Decrypt
-                  - kms:GenerateDataKey
-                Resource: !GetAtt TenantKmsKey.Arn
-              - Effect: Allow
-                Action:
-                  - comprehend:DetectPiiEntities
-                Resource: "*"
+                    "iam:PassedToService": "textract.amazonaws.com"
               - Effect: Allow
                 Action:
                   - cloudwatch:PutMetricData
@@ -1072,15 +1020,143 @@ Resources:
                 Action:
                   - states:StartExecution
                 Resource: !Sub "arn:${AWS::Partition}:states:${AWS::Region}:${AWS::AccountId}:stateMachine:praj-${Env}-document-pipeline"
-              # H / X10 — reviewer-callback path needs SendTaskSuccess/Failure
-              # when the resolve endpoint completes an enqueue_review wait,
-              # and the stage branch's enqueue_review handler needs the
-              # same grant for retry-from-failed states.
+              # DeployH-28 (2026-12-02): SendTaskSuccess/Failure/Heartbeat
+              # per the AWS IAM reference do NOT support resource-level
+              # permissions (they operate on opaque task tokens, not on
+              # state-machine ARNs). Prior scope to a state-machine ARN
+              # caused AccessDenied in the reviewer-callback path.
               - Effect: Allow
                 Action:
                   - states:SendTaskSuccess
                   - states:SendTaskFailure
-                Resource: !Sub "arn:${AWS::Partition}:states:${AWS::Region}:${AWS::AccountId}:stateMachine:praj-${Env}-document-pipeline"
+                  - states:SendTaskHeartbeat
+                Resource: "*"
+
+  # DeployH-28 (2026-12-02): AppStageExecutionRole -- the tenant-scoped
+  # execution role the AppFunction assumes per stage invoke. The
+  # AppFunction's own role (LambdaExecutionRole) has no tenant tag because
+  # SFN invokes Lambda via lambda:invoke (not sts:AssumeRole with a tag),
+  # so aws:PrincipalTag/tenant_id is always empty on that role's session.
+  # This new role is entered via sts:AssumeRole with a tenant_id session
+  # tag, which populates PrincipalTag correctly for every tenant-
+  # conditional permission below. The trust policy restricts the caller
+  # principal (LambdaExecutionRole) AND requires the session tag; without
+  # both, AssumeRole is denied. The stage_deps builder (code side) is
+  # responsible for setting the tag to payload["tenant_id"] -- same
+  # tenant that IngestLambda derived from the S3 object tag
+  # prajai:tenant at the ingest trust-boundary.
+  AppStageExecutionRole:
+    Type: AWS::IAM::Role
+    DependsOn: LambdaExecutionRole
+    Properties:
+      RoleName: !Sub "praj-${Env}-app-stage-execution"
+      MaxSessionDuration: 3600
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: TrustAppLambdaWithTenantTag
+            Effect: Allow
+            Principal:
+              AWS: !GetAtt LambdaExecutionRole.Arn
+            Action:
+              - sts:AssumeRole
+              - sts:TagSession
+            # FP-C1 parity: only permit session-tag requests that carry
+            # exactly tenant_id (nothing else) and non-empty value.
+            Condition:
+              ForAllValues:StringEquals:
+                sts:TagKeys: ["tenant_id"]
+              StringLike:
+                aws:RequestTag/tenant_id: "*"
+      Policies:
+        - PolicyName: app-stage-execution-inline
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              # Tenant-tagged S3 reads. ListBucket is prefix-scoped so
+              # cross-prefix enumeration is refused; the tenant match is
+              # on the object tag for the GET path.
+              - Sid: S3ListBucketPrefixScoped
+                Effect: Allow
+                Action: s3:ListBucket
+                Resource:
+                  - !GetAtt IngestBucket.Arn
+                  - !GetAtt EvidenceBucket.Arn
+                Condition:
+                  StringLike:
+                    "s3:prefix":
+                      - "raw/*"
+                      - "evidence/*"
+                      - "checkpoints/*"
+              - Sid: S3ReadTenantTagged
+                Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:GetObjectTagging
+                Resource:
+                  - !Sub "${IngestBucket.Arn}/*"
+                  - !Sub "${EvidenceBucket.Arn}/*"
+                Condition:
+                  StringEquals:
+                    "s3:ExistingObjectTag/prajai:tenant": "${aws:PrincipalTag/tenant_id}"
+              # Tenant-tagged S3 writes. RequestObjectTag check prevents
+              # writing objects tagged for a different tenant.
+              - Sid: S3WriteRequireTenantTag
+                Effect: Allow
+                Action:
+                  - s3:PutObject
+                  - s3:PutObjectTagging
+                Resource:
+                  - !Sub "${IngestBucket.Arn}/*"
+                  - !Sub "${EvidenceBucket.Arn}/*"
+                Condition:
+                  StringEquals:
+                    "s3:RequestObjectTag/prajai:tenant": "${aws:PrincipalTag/tenant_id}"
+              # Bedrock on tenant-tagged inference profiles. The
+              # inference-profile resource is tagged with prajai:tenant
+              # by the tenant-provisioning runbook; the H3 per-tenant
+              # allowlist in BedrockExtractor._resolve_model_id is
+              # defence-in-depth.
+              - Sid: BedrockInvokeTenantScoped
+                Effect: Allow
+                Action: bedrock:InvokeModel
+                Resource:
+                  - !Sub "arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:inference-profile/*"
+                Condition:
+                  StringEquals:
+                    "aws:ResourceTag/prajai:tenant": "${aws:PrincipalTag/tenant_id}"
+              # KMS sign/verify on the evidence signing key (tagged
+              # prajai:purpose=evidence-sign). Tenant tag enforced by
+              # the key's own resource policy; this is the caller grant.
+              - Sid: KmsSignEvidencePack
+                Effect: Allow
+                Action:
+                  - kms:Sign
+                  - kms:GetPublicKey
+                Resource: !GetAtt TenantSigningKey.Arn
+              # KMS symmetric decrypt + data-key generate for S3 SSE
+              # and secret decryption during cold-start hydration.
+              - Sid: KmsDataKey
+                Effect: Allow
+                Action:
+                  - kms:Decrypt
+                  - kms:GenerateDataKey
+                Resource: !GetAtt TenantKmsKey.Arn
+              # Textract async parse. No resource-level perms per
+              # AWS IAM reference; tenant isolation via the in-handler
+              # ensure_tenant_match + the session_tag on this role.
+              - Sid: TextractAsyncParse
+                Effect: Allow
+                Action:
+                  - textract:StartDocumentAnalysis
+                  - textract:GetDocumentAnalysis
+                Resource: "*"
+              # Comprehend PII detection; similarly resource-level perms
+              # unsupported by the API.
+              - Sid: ComprehendDetectPii
+                Effect: Allow
+                Action: comprehend:DetectPiiEntities
+                Resource: "*"
 
   AppFunction:
     Type: AWS::Lambda::Function
@@ -1134,6 +1210,13 @@ Resources:
           # Pre-this the stage wrote unsigned evidence packs -- K1
           # evidence-integrity contract was dead on prod.
           PRAJ_KMS_SIGNER_KEY_ARN: !GetAtt TenantSigningKey.Arn
+          # DeployH-28 (2026-12-02): stage_deps.build_deps assumes this
+          # role with the payload's tenant_id as a session tag, then
+          # uses the assumed-role credentials for every tenant-
+          # conditional boto3 client (S3, Bedrock, Textract, KMS Sign,
+          # Comprehend). The ARN is literal (!Sub with the fixed role
+          # name) to avoid a CFN dependency cycle between the two roles.
+          PRAJ_STAGE_ROLE_ARN: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/praj-${Env}-app-stage-execution"
           # DeployH-24 (2026-12-01): spend-cap tunables surfaced as
           # CFN parameters so operators can adjust without a template
           # deploy. Defaults mirror praj/config.py (50c per-doc,

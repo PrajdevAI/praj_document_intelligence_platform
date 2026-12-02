@@ -27,35 +27,126 @@ from typing import Any
 _LOG = logging.getLogger(__name__)
 
 
-@lru_cache(maxsize=1)
-def _s3_client() -> Any:
-    import boto3  # local import — dev tests don't need boto3
-    return boto3.client("s3")
+# DeployH-28 (2026-12-02): tenant-scoped boto3 clients via sts:AssumeRole.
+# The AppFunction's own role (LambdaExecutionRole) has no session tag --
+# SFN invokes Lambda via lambda:invoke which does not propagate the
+# invoker session tag. Pre-fix, every tag-conditional IAM check
+# (s3:PutObject, bedrock:InvokeModel, kms:Sign, ...) failed with
+# AccessDenied because ${aws:PrincipalTag/tenant_id} was always empty.
+#
+# Flow:
+#   1. build_deps reads payload["tenant_id"].
+#   2. _tenant_session(tenant_id) calls sts:AssumeRole on
+#      PRAJ_STAGE_ROLE_ARN with Tags=[{Key:"tenant_id",Value:tenant_id}].
+#      The returned credentials carry aws:PrincipalTag/tenant_id, so
+#      every tenant-conditional permission on AppStageExecutionRole
+#      fires correctly.
+#   3. Per-tenant boto3 Session is cached by (tenant_id,) with a TTL
+#      just under the STS 15-minute session cap (600 s + 30 s skew).
+#   4. Each service client (S3 / Textract / Bedrock / KMS) is built
+#      against that Session. SFN stays on a tenant-independent cache
+#      since task-token actions are Resource: "*" per AWS docs.
+#
+# Dev / unit-test path (no PRAJ_STAGE_ROLE_ARN set) falls back to the
+# legacy single-process client cache -- preserves backward compat with
+# tests that don't want to exercise AssumeRole.
 
 
-@lru_cache(maxsize=1)
-def _textract_client() -> Any:
+import time
+
+_LEGACY_CLIENTS: dict[str, Any] = {}
+
+
+def _legacy_client(service: str) -> Any:
+    """Dev / test fallback — direct boto3.client when no stage role
+    ARN is configured. One cache per service per process."""
     import boto3
-    return boto3.client("textract")
+    cached = _LEGACY_CLIENTS.get(service)
+    if cached is not None:
+        return cached
+    client = boto3.client(service)
+    _LEGACY_CLIENTS[service] = client
+    return client
+
+
+# Cache: tenant_id -> (expires_at_epoch_seconds, boto3.Session)
+_TENANT_SESSIONS: dict[str, tuple[float, Any]] = {}
+_SESSION_TTL_SECONDS = 600  # cache for 10 min; STS session lifetime 900 s
+
+
+def _assume_tenant_session(tenant_id: str, stage_role_arn: str) -> Any:
+    """sts:AssumeRole with tenant_id as a session tag; return a boto3
+    Session carrying the temp creds."""
+    import boto3
+    sts = boto3.client("sts")
+    resp = sts.assume_role(
+        RoleArn=stage_role_arn,
+        RoleSessionName=f"praj-stage-{tenant_id}"[:64],
+        DurationSeconds=900,
+        Tags=[{"Key": "tenant_id", "Value": tenant_id}],
+    )
+    creds = resp["Credentials"]
+    return boto3.Session(
+        aws_access_key_id=creds["AccessKeyId"],
+        aws_secret_access_key=creds["SecretAccessKey"],
+        aws_session_token=creds["SessionToken"],
+    )
+
+
+def _tenant_session(tenant_id: str) -> Any | None:
+    """Return a boto3 Session scoped to tenant_id. Falls back to None
+    (caller uses legacy clients) when PRAJ_STAGE_ROLE_ARN is unset --
+    the dev / unit-test path."""
+    stage_role_arn = os.environ.get("PRAJ_STAGE_ROLE_ARN") or ""
+    if not stage_role_arn:
+        return None
+
+    now = time.time()
+    cached = _TENANT_SESSIONS.get(tenant_id)
+    if cached is not None and cached[0] > now + 30:  # 30s skew buffer
+        return cached[1]
+
+    sess = _assume_tenant_session(tenant_id, stage_role_arn)
+    _TENANT_SESSIONS[tenant_id] = (now + _SESSION_TTL_SECONDS, sess)
+    return sess
+
+
+def _client(service: str, session: Any | None) -> Any:
+    """Build a boto3 client against the tenant session if present,
+    else fall back to the shared legacy (no-session-tag) client."""
+    if session is None:
+        return _legacy_client(service)
+    return session.client(service)
+
+
+# Public wrappers -- each takes the tenant session (or None) and returns
+# the appropriate client. Call sites in build_deps pass the session once.
+def _s3_client(session: Any | None = None) -> Any:
+    return _client("s3", session)
+
+
+def _textract_client(session: Any | None = None) -> Any:
+    return _client("textract", session)
 
 
 @lru_cache(maxsize=1)
 def _sfn_client() -> Any:
+    """SFN callbacks are NOT tenant-scoped at IAM (SendTaskSuccess/
+    Failure/Heartbeat use Resource: "*" per AWS docs -- DeployH-28).
+    Shared legacy client is fine."""
     import boto3
     return boto3.client("stepfunctions")
 
 
-@lru_cache(maxsize=1)
-def _bedrock_client() -> Any:
-    import boto3
-    return boto3.client("bedrock-runtime")
+def _bedrock_client(session: Any | None = None) -> Any:
+    return _client("bedrock-runtime", session)
 
 
-@lru_cache(maxsize=1)
-def _kms_client() -> Any:
-    """DeployH-23 — lazy KMS client for the export_evidence signer."""
-    import boto3
-    return boto3.client("kms")
+def _kms_client(session: Any | None = None) -> Any:
+    """DeployH-23 KMS client for the export_evidence signer; DeployH-28
+    routes through the tenant session so kms:Sign on TenantSigningKey
+    is evaluated under the tagged principal."""
+    return _client("kms", session)
 
 
 class _S3CheckpointStore:
@@ -116,7 +207,14 @@ def build_deps(stage_name: str, payload: dict[str, Any]) -> dict[str, Any]:
     from ..schemas import get_registry
 
     settings = get_settings()
-    s3 = _s3_client()
+    # DeployH-28 (2026-12-02): assume AppStageExecutionRole with the
+    # payload's tenant_id as a session tag BEFORE any tenant-conditional
+    # boto3 call. The returned Session carries aws:PrincipalTag/tenant_id
+    # so every IAM Condition on the stage role fires correctly. When
+    # PRAJ_STAGE_ROLE_ARN is unset (dev / unit tests), _tenant_session
+    # returns None and the legacy single-process clients are used.
+    _stage_session = _tenant_session(payload.get("tenant_id") or "")
+    s3 = _s3_client(_stage_session)
 
     # DeployH-25 (2026-12-01): set the tenant ContextVar BEFORE opening
     # the DB session. ``session_scope`` on Postgres enforces an R2
@@ -175,12 +273,12 @@ def build_deps(stage_name: str, payload: dict[str, Any]) -> dict[str, Any]:
     }
 
     if stage_name == "parse":
-        deps["textract_client"] = _textract_client()
+        deps["textract_client"] = _textract_client(_stage_session)
         deps["textract_sns_topic_arn"] = settings.textract_sns_topic_arn
         deps["textract_role_arn"] = settings.textract_role_arn
     if stage_name in ("extract", "recover"):
         from ..engines.bedrock_extractor import BedrockExtractor
-        deps["extractor"] = BedrockExtractor(_bedrock_client())
+        deps["extractor"] = BedrockExtractor(_bedrock_client(_stage_session))
     if stage_name == "enqueue_review":
         deps["callback_token"] = payload.get("callback_token")
     # DeployH-23 (2026-12-01): K1 evidence-pack signing. The export_evidence
@@ -194,7 +292,7 @@ def build_deps(stage_name: str, payload: dict[str, Any]) -> dict[str, Any]:
         if key_arn:
             from ..evidence.kms_signer import KmsSigner
             deps["signer"] = KmsSigner(
-                client=_kms_client(),
+                client=_kms_client(_stage_session),
                 key_id=key_arn,
                 algorithm=settings.kms_signer_algorithm,
             )

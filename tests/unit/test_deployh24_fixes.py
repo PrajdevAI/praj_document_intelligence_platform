@@ -432,17 +432,18 @@ def test_build_deps_sets_tenant_context_before_opening_db_session(monkeypatch):
 def test_cfn_and_iam_mirror_s3_listbucket_includes_checkpoints_prefix():
     """DeployH-26 (2026-12-01): staging surfaced an AccessDenied on
     s3:ListBucket when S3LedgerStore.load GETs a non-existent ledger
-    key on the first stage invocation (before any stage has written
-    one). Root cause: the IAM policy allowed s3:ListBucket only on
-    `raw/*` and `evidence/*` prefixes, not `checkpoints/*`. S3 refuses
-    to leak key existence to unauthorised callers, so it returned
-    AccessDenied instead of NoSuchKey -- and S3LedgerStore.load only
-    handles NoSuchKey. Guard: both CFN inline and the JSON mirror must
-    carry `checkpoints/*` in the ListBucket prefix set."""
-    # CFN inline side.
+    key on the first stage invocation. Root cause: the IAM policy
+    allowed s3:ListBucket only on `raw/*` and `evidence/*` prefixes,
+    not `checkpoints/*`.
+
+    DeployH-28 (2026-12-02): the s3:ListBucket grant moved from
+    LambdaExecutionRole to AppStageExecutionRole (Lambda now assumes
+    the stage role with a tenant_id session tag before any tenant-
+    conditional boto3 call). Guard both the CFN inline on the new role
+    AND the new app-stage-execution.json mirror."""
     tree = _cfn()
     role_statements = (
-        tree["Resources"]["LambdaExecutionRole"]
+        tree["Resources"]["AppStageExecutionRole"]
         ["Properties"]["Policies"][0]
         ["PolicyDocument"]["Statement"]
     )
@@ -458,16 +459,15 @@ def test_cfn_and_iam_mirror_s3_listbucket_includes_checkpoints_prefix():
             )
             break
     assert cfn_listbucket_prefixes is not None, (
-        "CFN inline missing s3:ListBucket statement"
+        "CFN AppStageExecutionRole missing s3:ListBucket statement"
     )
     assert "checkpoints/*" in cfn_listbucket_prefixes, (
-        f"DeployH-26: CFN inline s3:ListBucket must include checkpoints/*; "
-        f"got {cfn_listbucket_prefixes}"
+        f"DeployH-26: CFN AppStageExecutionRole s3:ListBucket must "
+        f"include checkpoints/*; got {cfn_listbucket_prefixes}"
     )
 
-    # JSON mirror side.
     iam_json = json.loads(
-        (REPO_ROOT / "infra" / "iam" / "app-lambda.json").read_text(encoding="utf-8")
+        (REPO_ROOT / "infra" / "iam" / "app-stage-execution.json").read_text(encoding="utf-8")
     )
     json_listbucket_prefixes = None
     for s in iam_json["Statement"]:
@@ -480,30 +480,53 @@ def test_cfn_and_iam_mirror_s3_listbucket_includes_checkpoints_prefix():
             break
     assert json_listbucket_prefixes is not None
     assert "checkpoints/*" in json_listbucket_prefixes, (
-        f"DeployH-26: app-lambda.json mirror must include checkpoints/*; "
-        f"got {json_listbucket_prefixes}"
+        f"DeployH-26: app-stage-execution.json mirror must include "
+        f"checkpoints/*; got {json_listbucket_prefixes}"
     )
 
 
-def test_cfn_lambda_role_write_conditions_use_tenantid_not_principaltag():
-    """DeployH-27 (2026-12-02): staging surfaced an AccessDenied on
-    s3:PutObject at arrival._handler. Root cause: the LambdaExecutionRole
-    PutObject and BedrockInvokeModel conditions matched against
-    ${aws:PrincipalTag/tenant_id}, but the Lambda runs under its own
-    role (not via AssumeRole), so PrincipalTag was always empty -- every
-    tagged write failed. Fix: match against !Ref TenantId (the stack
-    is single-tenant-per-deploy). This guard prevents the dead
-    PrincipalTag reference from being reintroduced."""
+def test_cfn_app_stage_role_write_conditions_use_principaltag():
+    """DeployH-27 was a stepping stone (`!Ref TenantId`); DeployH-28
+    supersedes it by introducing AppStageExecutionRole which is
+    entered via sts:AssumeRole with a tenant_id session tag. Under
+    the assumed-role session, `aws:PrincipalTag/tenant_id` is now
+    correctly populated, so the tenant-conditional grants moved from
+    LambdaExecutionRole (where PrincipalTag was always empty) to
+    AppStageExecutionRole (where it is set by the AssumeRole call).
+
+    This guard ensures: (a) LambdaExecutionRole no longer carries the
+    tenant-conditional s3:PutObject / bedrock:InvokeModel statements,
+    and (b) AppStageExecutionRole carries them with the correct
+    PrincipalTag reference."""
     tree = _cfn()
-    role_statements = (
+
+    # Lambda role: tenant-conditional writes must NOT be here.
+    lambda_statements = (
         tree["Resources"]["LambdaExecutionRole"]
         ["Properties"]["Policies"][0]
         ["PolicyDocument"]["Statement"]
     )
+    for s in lambda_statements:
+        action = s.get("Action")
+        actions = action if isinstance(action, list) else [action]
+        assert "s3:PutObject" not in actions, (
+            "DeployH-28: s3:PutObject moved from LambdaExecutionRole to "
+            "AppStageExecutionRole"
+        )
+        assert "bedrock:InvokeModel" not in actions, (
+            "DeployH-28: bedrock:InvokeModel moved from LambdaExecutionRole "
+            "to AppStageExecutionRole"
+        )
 
+    # Stage role: both statements must be here, conditioned on PrincipalTag.
+    stage_statements = (
+        tree["Resources"]["AppStageExecutionRole"]
+        ["Properties"]["Policies"][0]
+        ["PolicyDocument"]["Statement"]
+    )
     s3_put_cond_value = None
     bedrock_cond_value = None
-    for s in role_statements:
+    for s in stage_statements:
         action = s.get("Action")
         actions = action if isinstance(action, list) else [action]
         if "s3:PutObject" in actions:
@@ -520,25 +543,20 @@ def test_cfn_lambda_role_write_conditions_use_tenantid_not_principaltag():
             )
 
     assert s3_put_cond_value is not None, (
-        "LambdaExecutionRole missing s3:PutObject statement"
+        "AppStageExecutionRole missing s3:PutObject statement"
     )
     assert bedrock_cond_value is not None, (
-        "LambdaExecutionRole missing bedrock:InvokeModel statement"
+        "AppStageExecutionRole missing bedrock:InvokeModel statement"
     )
 
-    # The YAML loader short-tag shim constructs !Ref as the scalar
-    # "TenantId". Reject any form of the old PrincipalTag reference.
     for cond_name, cond_value in (
         ("s3:PutObject", s3_put_cond_value),
         ("bedrock:InvokeModel", bedrock_cond_value),
     ):
-        assert "PrincipalTag" not in str(cond_value), (
-            f"DeployH-27: {cond_name} condition still references the dead "
-            f"${{aws:PrincipalTag/tenant_id}} -- Lambda execution context "
-            f"has no session tag. Got: {cond_value!r}"
-        )
-        assert "TenantId" in str(cond_value) or cond_value == "TenantId", (
-            f"DeployH-27: {cond_name} condition must reference !Ref TenantId; "
+        assert "PrincipalTag/tenant_id" in str(cond_value), (
+            f"DeployH-28: {cond_name} must reference "
+            f"${{aws:PrincipalTag/tenant_id}} on the stage role "
+            f"(the AssumeRole session tag populates it correctly); "
             f"got {cond_value!r}"
         )
 
@@ -566,30 +584,52 @@ def test_build_deps_rejects_payload_without_tenant_id(monkeypatch):
     get_settings.cache_clear()
 
 
-def test_app_lambda_json_still_mirrors_cfn_inline_textract_grant():
-    """DeployH-23 added textract:* to both the CFN inline and the
-    app-lambda.json mirror. Guard: both still carry it after DeployH-24."""
+def test_textract_grant_moved_to_app_stage_execution_role():
+    """DeployH-23 added textract:* to the AppFunction's execution role.
+    DeployH-28 moved it to AppStageExecutionRole (entered via AssumeRole
+    with tenant session tag) along with the other tenant-conditional
+    perms. Guard: the CFN inline AND the new app-stage-execution.json
+    mirror both carry textract:StartDocumentAnalysis + GetDocumentAnalysis;
+    LambdaExecutionRole no longer does."""
+    # JSON mirror for the stage role.
     iam_json = json.loads(
-        (REPO_ROOT / "infra" / "iam" / "app-lambda.json").read_text(encoding="utf-8")
+        (REPO_ROOT / "infra" / "iam" / "app-stage-execution.json").read_text(encoding="utf-8")
     )
     sids = [s.get("Sid") for s in iam_json["Statement"]]
-    assert "TextractAsyncParse" in sids
+    assert "TextractAsyncParse" in sids, (
+        "DeployH-28: app-stage-execution.json must carry TextractAsyncParse"
+    )
 
     tree = _cfn()
-    role_statements = (
+
+    # Stage role: must carry textract.
+    stage_statements = (
+        tree["Resources"]["AppStageExecutionRole"]
+        ["Properties"]["Policies"][0]
+        ["PolicyDocument"]["Statement"]
+    )
+    stage_has_textract = False
+    for s in stage_statements:
+        action = s.get("Action")
+        actions = action if isinstance(action, list) else [action]
+        if "textract:StartDocumentAnalysis" in actions:
+            stage_has_textract = True
+            break
+    assert stage_has_textract, (
+        "DeployH-28: textract:StartDocumentAnalysis must live on "
+        "AppStageExecutionRole, not LambdaExecutionRole"
+    )
+
+    # Lambda role: must NOT carry textract anymore.
+    lambda_statements = (
         tree["Resources"]["LambdaExecutionRole"]
         ["Properties"]["Policies"][0]
         ["PolicyDocument"]["Statement"]
     )
-    textract_present = False
-    for s in role_statements:
+    for s in lambda_statements:
         action = s.get("Action")
-        if isinstance(action, str) and action == "textract:StartDocumentAnalysis":
-            textract_present = True
-            break
-        if isinstance(action, list) and "textract:StartDocumentAnalysis" in action:
-            textract_present = True
-            break
-    assert textract_present, (
-        "DeployH-23 textract:* grant is missing from CFN inline policy"
-    )
+        actions = action if isinstance(action, list) else [action]
+        assert "textract:StartDocumentAnalysis" not in actions, (
+            "DeployH-28: textract:StartDocumentAnalysis must be removed "
+            "from LambdaExecutionRole (moved to AppStageExecutionRole)"
+        )

@@ -1,0 +1,111 @@
+{
+  "Version": "2012-10-17",
+  "_comment": "DeployH-28 (2026-12-02) -- tenant-scoped execution role the AppFunction assumes per stage invoke. Mirrors infra/cloudformation/main.yaml::AppStageExecutionRole.Policies[0].PolicyDocument.Statement for operator / security-review parity. Template placeholders {Env}, {AccountId}, {Region} are substituted at deploy time. Trust policy (NOT in this file; see main.yaml) requires sts:TagKeys exactly ['tenant_id'] and aws:RequestTag/tenant_id non-empty; without both, AssumeRole is refused. The tag value flows: S3 upload tag prajai:tenant -> IngestLambda payload.tenant_id -> stage_deps.build_deps session tag -> aws:PrincipalTag/tenant_id on every Condition below.",
+  "Statement": [
+    {
+      "_comment": "S3 ListBucket prefix-scoped so cross-prefix enumeration is refused. ListBucket does not populate s3:ExistingObjectTag so the tenant-tag match moves to the per-object Get/Put below.",
+      "Sid": "S3ListBucketPrefixScoped",
+      "Effect": "Allow",
+      "Action": "s3:ListBucket",
+      "Resource": [
+        "arn:aws:s3:::praj-{Env}-{AccountId}-ingest",
+        "arn:aws:s3:::praj-{Env}-{AccountId}-evidence"
+      ],
+      "Condition": {
+        "StringLike": {
+          "s3:prefix": ["raw/*", "evidence/*", "checkpoints/*"]
+        }
+      }
+    },
+    {
+      "_comment": "Per-object GetObject requires the object's tenant tag to match the session's tenant_id. Prevents cross-tenant reads under the same stage role.",
+      "Sid": "S3ReadTenantTagged",
+      "Effect": "Allow",
+      "Action": [
+        "s3:GetObject",
+        "s3:GetObjectTagging"
+      ],
+      "Resource": [
+        "arn:aws:s3:::praj-{Env}-{AccountId}-ingest/*",
+        "arn:aws:s3:::praj-{Env}-{AccountId}-evidence/*"
+      ],
+      "Condition": {
+        "StringEquals": {
+          "s3:ExistingObjectTag/prajai:tenant": "${aws:PrincipalTag/tenant_id}"
+        }
+      }
+    },
+    {
+      "_comment": "PutObject requires the caller to set prajai:tenant tag to the session's tenant_id on the request. The checkpoint / evidence stores set this tag on every put.",
+      "Sid": "S3WriteRequireTenantTag",
+      "Effect": "Allow",
+      "Action": [
+        "s3:PutObject",
+        "s3:PutObjectTagging"
+      ],
+      "Resource": [
+        "arn:aws:s3:::praj-{Env}-{AccountId}-ingest/*",
+        "arn:aws:s3:::praj-{Env}-{AccountId}-evidence/*"
+      ],
+      "Condition": {
+        "StringEquals": {
+          "s3:RequestObjectTag/prajai:tenant": "${aws:PrincipalTag/tenant_id}"
+        }
+      }
+    },
+    {
+      "_comment": "Bedrock inference-profile InvokeModel scoped to resources tagged with the session's tenant_id. Per-tenant profile ARNs are tagged with prajai:tenant by the tenant-provisioning runbook; the H3 allowlist in BedrockExtractor._resolve_model_id is defence-in-depth.",
+      "Sid": "BedrockInvokeTenantScoped",
+      "Effect": "Allow",
+      "Action": "bedrock:InvokeModel",
+      "Resource": "arn:aws:bedrock:{Region}:{AccountId}:inference-profile/*",
+      "Condition": {
+        "StringEquals": {
+          "aws:ResourceTag/prajai:tenant": "${aws:PrincipalTag/tenant_id}"
+        }
+      }
+    },
+    {
+      "_comment": "KMS sign for evidence pack. Key is RSA_2048 SIGN_VERIFY tagged prajai:purpose=evidence-sign; tenant isolation on the key is via the key's own resource policy.",
+      "Sid": "KmsSignEvidencePack",
+      "Effect": "Allow",
+      "Action": [
+        "kms:Sign",
+        "kms:GetPublicKey"
+      ],
+      "Resource": "arn:aws:kms:{Region}:{AccountId}:key/*",
+      "Condition": {
+        "StringEquals": {
+          "aws:ResourceTag/prajai:purpose": "evidence-sign"
+        }
+      }
+    },
+    {
+      "_comment": "KMS symmetric data-key operations for S3 SSE + secret-decryption during cold-start hydration. The CMK is tagged prajai:env for environment-level scoping.",
+      "Sid": "KmsDataKey",
+      "Effect": "Allow",
+      "Action": [
+        "kms:Decrypt",
+        "kms:GenerateDataKey"
+      ],
+      "Resource": "arn:aws:kms:{Region}:{AccountId}:key/*"
+    },
+    {
+      "_comment": "Textract async parse. No resource-level permissions per AWS IAM reference; tenant isolation via the session tag on this role.",
+      "Sid": "TextractAsyncParse",
+      "Effect": "Allow",
+      "Action": [
+        "textract:StartDocumentAnalysis",
+        "textract:GetDocumentAnalysis"
+      ],
+      "Resource": "*"
+    },
+    {
+      "_comment": "Comprehend PII detection. Resource-level permissions unsupported by the API.",
+      "Sid": "ComprehendDetectPii",
+      "Effect": "Allow",
+      "Action": "comprehend:DetectPiiEntities",
+      "Resource": "*"
+    }
+  ]
+}
