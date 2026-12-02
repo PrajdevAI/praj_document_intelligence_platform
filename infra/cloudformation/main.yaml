@@ -43,6 +43,19 @@ Parameters:
     Type: String
     Default: ""
     Description: Optional Bedrock guardrail id attached to extraction calls.
+  # DeployH-24 (2026-12-01): spend-cap tunables surfaced as CFN params.
+  # Defaults mirror praj/config.py; operators can lower in staging and
+  # raise in prod without a code change.
+  PerDocSpendCapCents:
+    Type: Number
+    Default: 50
+    MinValue: 1
+    Description: Per-document spend cap (cents). D2 pre-flight gate.
+  MaxExtractCallCostCents:
+    Type: Number
+    Default: 20
+    MinValue: 1
+    Description: Pre-flight estimate for a single Bedrock extract call (cents).
   AuroraMinCapacity:
     Type: Number
     Default: 0.5
@@ -824,6 +837,46 @@ Resources:
       RetentionInDays: 30
       KmsKeyId: !GetAtt TenantKmsKey.Arn
 
+  # DeployH-24 (2026-12-01): K1 compliance-gap alarm. The DeployH-23
+  # mitigation at praj/workflow/stage_deps.py emits a
+  # `k1_compliance_gap` WARNING whenever the export_evidence stage
+  # runs in Lambda with no KMS signer key. This filter + alarm turn
+  # that log signal into a paged incident so a misconfigured deploy
+  # (missing PRAJ_KMS_SIGNER_KEY_ARN, stack drift, parameter rollback)
+  # cannot silently produce unsigned evidence packs.
+  K1ComplianceGapMetricFilter:
+    Type: AWS::Logs::MetricFilter
+    Properties:
+      LogGroupName: !Ref AppLogGroup
+      FilterPattern: "k1_compliance_gap"
+      MetricTransformations:
+        - MetricName: !Sub "praj-${Env}-k1-compliance-gap"
+          MetricNamespace: "Praj/Pipeline"
+          MetricValue: "1"
+          DefaultValue: 0
+          Unit: Count
+
+  K1ComplianceGapAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "praj-${Env}-k1-compliance-gap"
+      AlarmDescription: >
+        K1 evidence-integrity compliance gap: the export_evidence
+        stage ran in Lambda with no KMS signer key configured.
+        Signed-evidence contract is NOT being enforced on affected
+        documents. Check PRAJ_KMS_SIGNER_KEY_ARN on AppFunction env
+        and re-deploy; replay affected documents from DLQ once fixed.
+      Namespace: "Praj/Pipeline"
+      MetricName: !Sub "praj-${Env}-k1-compliance-gap"
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - !Ref AlertTopic
+
   LambdaSecurityGroup:
     Type: AWS::EC2::SecurityGroup
     Properties:
@@ -1048,6 +1101,14 @@ Resources:
           # Pre-this the stage wrote unsigned evidence packs -- K1
           # evidence-integrity contract was dead on prod.
           PRAJ_KMS_SIGNER_KEY_ARN: !GetAtt TenantSigningKey.Arn
+          # DeployH-24 (2026-12-01): spend-cap tunables surfaced as
+          # CFN parameters so operators can adjust without a template
+          # deploy. Defaults mirror praj/config.py (50c per-doc,
+          # 20c per extract call). The extract stage reads the per-doc
+          # cap at D2 pre-flight; the max_extract_call_cost_cents is
+          # the pre-flight estimate against the cap.
+          PRAJ_PER_DOC_SPEND_CAP_CENTS: !Ref PerDocSpendCapCents
+          PRAJ_MAX_EXTRACT_CALL_COST_CENTS: !Ref MaxExtractCallCostCents
       LoggingConfig:
         LogFormat: JSON
         LogGroup: !Ref AppLogGroup
@@ -1242,6 +1303,75 @@ Resources:
     Properties:
       VpcId: !Ref VpcId
       ServiceName: !Sub "com.amazonaws.${AWS::Region}.bedrock-runtime"
+      VpcEndpointType: Interface
+      PrivateDnsEnabled: true
+      SubnetIds: !Ref PrivateSubnetIds
+      SecurityGroupIds:
+        - !GetAtt InterfaceEndpointSecurityGroup.GroupId
+
+  # DeployH-24 (2026-12-01): NAT-free architecture requires interface
+  # endpoints for every AWS API the AppFunction / IngestLambda / SFN
+  # call paths reach. Pre-this, Textract / STS / Step Functions /
+  # CloudWatch metrics / Comprehend calls would attempt egress through
+  # a NAT gateway that the approved architecture does not provision.
+  # Each endpoint sits in the same InterfaceEndpointSecurityGroup
+  # (HTTPS from the Lambda SG only) as the existing endpoints.
+
+  VpcEndpointTextract:
+    Type: AWS::EC2::VPCEndpoint
+    Condition: CreateVpcEndpoints
+    Properties:
+      VpcId: !Ref VpcId
+      ServiceName: !Sub "com.amazonaws.${AWS::Region}.textract"
+      VpcEndpointType: Interface
+      PrivateDnsEnabled: true
+      SubnetIds: !Ref PrivateSubnetIds
+      SecurityGroupIds:
+        - !GetAtt InterfaceEndpointSecurityGroup.GroupId
+
+  VpcEndpointStates:
+    Type: AWS::EC2::VPCEndpoint
+    Condition: CreateVpcEndpoints
+    Properties:
+      VpcId: !Ref VpcId
+      ServiceName: !Sub "com.amazonaws.${AWS::Region}.states"
+      VpcEndpointType: Interface
+      PrivateDnsEnabled: true
+      SubnetIds: !Ref PrivateSubnetIds
+      SecurityGroupIds:
+        - !GetAtt InterfaceEndpointSecurityGroup.GroupId
+
+  VpcEndpointSts:
+    Type: AWS::EC2::VPCEndpoint
+    Condition: CreateVpcEndpoints
+    Properties:
+      VpcId: !Ref VpcId
+      ServiceName: !Sub "com.amazonaws.${AWS::Region}.sts"
+      VpcEndpointType: Interface
+      PrivateDnsEnabled: true
+      SubnetIds: !Ref PrivateSubnetIds
+      SecurityGroupIds:
+        - !GetAtt InterfaceEndpointSecurityGroup.GroupId
+
+  VpcEndpointMonitoring:
+    Type: AWS::EC2::VPCEndpoint
+    Condition: CreateVpcEndpoints
+    Properties:
+      VpcId: !Ref VpcId
+      # CloudWatch metrics (PutMetricData) use the `monitoring` service name.
+      ServiceName: !Sub "com.amazonaws.${AWS::Region}.monitoring"
+      VpcEndpointType: Interface
+      PrivateDnsEnabled: true
+      SubnetIds: !Ref PrivateSubnetIds
+      SecurityGroupIds:
+        - !GetAtt InterfaceEndpointSecurityGroup.GroupId
+
+  VpcEndpointComprehend:
+    Type: AWS::EC2::VPCEndpoint
+    Condition: CreateVpcEndpoints
+    Properties:
+      VpcId: !Ref VpcId
+      ServiceName: !Sub "com.amazonaws.${AWS::Region}.comprehend"
       VpcEndpointType: Interface
       PrivateDnsEnabled: true
       SubnetIds: !Ref PrivateSubnetIds

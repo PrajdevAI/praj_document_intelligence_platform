@@ -203,13 +203,31 @@ class BedrockExtractor:
         tokens_out = 0
 
         attempts = max(1, int(settings.instructor_max_retries) + 1)
+        # DeployH-24 (2026-12-01): Bedrock Guardrails content-filtering.
+        # When a guardrail ID is configured, every converse call passes
+        # guardrailConfig; Bedrock applies the guardrail server-side
+        # before the model sees the prompt and before the user sees the
+        # response. No-op when the id is None (pre-DeployH-24 behavior).
+        converse_kwargs: dict[str, Any] = {
+            "modelId": model_id,
+            "messages": [{"role": "user", "content": [{"text": prompt}]}],
+            "inferenceConfig": {"temperature": 0.0, "maxTokens": 2048},
+        }
+        if settings.bedrock_guardrail_id:
+            converse_kwargs["guardrailConfig"] = {
+                "guardrailIdentifier": settings.bedrock_guardrail_id,
+                "guardrailVersion": settings.bedrock_guardrail_version,
+                # ECC advisory (post-DeployH-24 review): trace="enabled"
+                # so blocked calls carry the policy / content details in
+                # the guardrailResult. Without this, Bedrock blocks are
+                # opaque in CloudTrail -- auditors see "blocked" but
+                # not which policy fired or what content tripped it.
+                # Negligible cost on unblocked calls.
+                "trace": "enabled",
+            }
         for attempt in range(attempts):
             try:
-                resp = self.client.converse(
-                    modelId=model_id,
-                    messages=[{"role": "user", "content": [{"text": prompt}]}],
-                    inferenceConfig={"temperature": 0.0, "maxTokens": 2048},
-                )
+                resp = self.client.converse(**converse_kwargs)
             except Exception as exc:  # noqa: BLE001 — boto3/botocore raise diverse concrete types; retry on all
                 last_error = exc
                 _LOG.warning(

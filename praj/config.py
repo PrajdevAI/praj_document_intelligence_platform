@@ -88,6 +88,16 @@ class Settings:
 
     tenant_inference_profiles: Mapping[str, str] = field(default_factory=dict)
 
+    # DeployH-24 (2026-12-01): Bedrock Guardrails content-filtering.
+    # CFN already wires PRAJ_BEDROCK_GUARDRAIL_ID on AppFunction env
+    # (pre-existing dead wire); this field + the extractor read close
+    # the loop. When the id is set, BedrockExtractor passes
+    # guardrailConfig to every Converse call. None (default) = no
+    # guardrail = pre-DeployH-24 behavior. Placed at end of dataclass
+    # to preserve the required/defaulted field-order invariant.
+    bedrock_guardrail_id: str | None = None
+    bedrock_guardrail_version: str = "DRAFT"
+
     @property
     def is_prod(self) -> bool:
         return self.env.lower() == "prod"
@@ -237,4 +247,8 @@ def get_settings() -> Settings:
         ingest_bucket=_get("PRAJ_INGEST_BUCKET", _get("PRAJ_S3_BUCKET", "praj-dev-ingest"))
         or "praj-dev-ingest",
         tenant_inference_profiles=_get_json("PRAJ_TENANT_INFERENCE_PROFILES", {}),
+        # DeployH-24: Bedrock Guardrails. Guardrail ID is only applied
+        # when set; version defaults to "DRAFT" per the AWS SDK default.
+        bedrock_guardrail_id=os.environ.get("PRAJ_BEDROCK_GUARDRAIL_ID") or None,
+        bedrock_guardrail_version=_get("PRAJ_BEDROCK_GUARDRAIL_VERSION", "DRAFT") or "DRAFT",
     )
