@@ -13,6 +13,7 @@
       ]
     },
     {
+      "_comment": "DeployH-26 (2026-12-01): checkpoints/* added so S3 returns NoSuchKey (not AccessDenied) when S3LedgerStore.load GETs the cost-ledger key on the first stage invocation. Mirrors infra/cloudformation/main.yaml LambdaExecutionRole inline.",
       "Sid": "S3ListBucketPrefixScoped",
       "Effect": "Allow",
       "Action": "s3:ListBucket",

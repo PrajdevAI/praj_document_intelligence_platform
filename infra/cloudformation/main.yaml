@@ -931,6 +931,17 @@ Resources:
               # S3 bucket listing (no object-tag condition because
               # s3:ExistingObjectTag is not populated in the ListBucket
               # request context). Bucket+prefix scoping already isolates.
+              # DeployH-26 (2026-12-01): added checkpoints/* so S3 returns
+              # NoSuchKey (not AccessDenied) when S3LedgerStore.load
+              # tries to GET the cost-ledger key on the first stage
+              # invocation (before any stage has written one). Without
+              # ListBucket on the prefix, S3 refuses to leak key
+              # existence and masks the NoSuchKey as AccessDenied --
+              # S3LedgerStore.load already handles NoSuchKey (returns []
+              # at ledger_store.py:73-75) but has no safe handling for
+              # AccessDenied. Checkpoints themselves never hit this
+              # because the pipeline always PUTs before GETs; the ledger
+              # uniquely GETs on the first stage with no prior write.
               - Effect: Allow
                 Action:
                   - s3:ListBucket
@@ -942,6 +953,7 @@ Resources:
                     "s3:prefix":
                       - "raw/*"
                       - "evidence/*"
+                      - "checkpoints/*"
               # S3 reads — scoped to tenant-tagged objects when tags are
               # present. Objects without the tag fall through to the
               # bucket+KMS+prefix isolation; the app is responsible for

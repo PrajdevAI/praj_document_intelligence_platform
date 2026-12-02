@@ -429,6 +429,62 @@ def test_build_deps_sets_tenant_context_before_opening_db_session(monkeypatch):
     get_settings.cache_clear()
 
 
+def test_cfn_and_iam_mirror_s3_listbucket_includes_checkpoints_prefix():
+    """DeployH-26 (2026-12-01): staging surfaced an AccessDenied on
+    s3:ListBucket when S3LedgerStore.load GETs a non-existent ledger
+    key on the first stage invocation (before any stage has written
+    one). Root cause: the IAM policy allowed s3:ListBucket only on
+    `raw/*` and `evidence/*` prefixes, not `checkpoints/*`. S3 refuses
+    to leak key existence to unauthorised callers, so it returned
+    AccessDenied instead of NoSuchKey -- and S3LedgerStore.load only
+    handles NoSuchKey. Guard: both CFN inline and the JSON mirror must
+    carry `checkpoints/*` in the ListBucket prefix set."""
+    # CFN inline side.
+    tree = _cfn()
+    role_statements = (
+        tree["Resources"]["LambdaExecutionRole"]
+        ["Properties"]["Policies"][0]
+        ["PolicyDocument"]["Statement"]
+    )
+    cfn_listbucket_prefixes = None
+    for s in role_statements:
+        action = s.get("Action")
+        actions = action if isinstance(action, list) else [action]
+        if "s3:ListBucket" in actions:
+            cfn_listbucket_prefixes = (
+                s.get("Condition", {})
+                .get("StringLike", {})
+                .get("s3:prefix", [])
+            )
+            break
+    assert cfn_listbucket_prefixes is not None, (
+        "CFN inline missing s3:ListBucket statement"
+    )
+    assert "checkpoints/*" in cfn_listbucket_prefixes, (
+        f"DeployH-26: CFN inline s3:ListBucket must include checkpoints/*; "
+        f"got {cfn_listbucket_prefixes}"
+    )
+
+    # JSON mirror side.
+    iam_json = json.loads(
+        (REPO_ROOT / "infra" / "iam" / "app-lambda.json").read_text(encoding="utf-8")
+    )
+    json_listbucket_prefixes = None
+    for s in iam_json["Statement"]:
+        if s.get("Sid") == "S3ListBucketPrefixScoped":
+            json_listbucket_prefixes = (
+                s.get("Condition", {})
+                .get("StringLike", {})
+                .get("s3:prefix", [])
+            )
+            break
+    assert json_listbucket_prefixes is not None
+    assert "checkpoints/*" in json_listbucket_prefixes, (
+        f"DeployH-26: app-lambda.json mirror must include checkpoints/*; "
+        f"got {json_listbucket_prefixes}"
+    )
+
+
 def test_build_deps_rejects_payload_without_tenant_id(monkeypatch):
     """R2 defence-in-depth: build_deps must refuse an empty tenant_id.
     dispatcher.validate_payload would normally reject the payload first,
