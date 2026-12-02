@@ -118,6 +118,37 @@ def build_deps(stage_name: str, payload: dict[str, Any]) -> dict[str, Any]:
     settings = get_settings()
     s3 = _s3_client()
 
+    # DeployH-25 (2026-12-01): set the tenant ContextVar BEFORE opening
+    # the DB session. ``session_scope`` on Postgres enforces an R2
+    # invariant at praj/data/db.py:63-69:
+    #     if not _current_tenant.get():
+    #         raise RuntimeError("session_scope requires an active tenant")
+    # The dispatcher (stage_dispatcher.py:212) also calls
+    # set_current_tenant, but that is INSIDE dispatch() -- after
+    # build_deps has already tried to open the session. Pre-fix, every
+    # Postgres SFN invoke hit the R2 invariant and the DeployH-23
+    # silent-swallow fix correctly surfaced it instead of hiding behind
+    # the "textract deps missing" red herring.
+    #
+    # The tenant_id is the one from the payload (validated non-empty by
+    # the dispatcher's validate_payload before dispatch is called; here
+    # build_deps runs ahead of dispatch, so we validate inline). The
+    # tenant has already been trust-boundary-enforced at the ingest
+    # edge (S3 object tag ``prajai:tenant`` -> IngestLambda ->
+    # StagePayload), so trusting it here is sound.
+    #
+    # The token is returned on the deps dict so the handler's outer
+    # finally can reset_current_tenant -- prevents cross-tenant leakage
+    # on a warm container that goes on to serve a different payload.
+    from ..data.tenancy import set_current_tenant
+    _payload_tenant = payload.get("tenant_id") or ""
+    if not _payload_tenant:
+        raise RuntimeError(
+            "build_deps: payload['tenant_id'] is required to open a "
+            "DB session (R2 invariant in session_scope)"
+        )
+    _tenant_token = set_current_tenant(_payload_tenant)
+
     cm = session_scope()
     session = cm.__enter__()
 
@@ -134,6 +165,9 @@ def build_deps(stage_name: str, payload: dict[str, Any]) -> dict[str, Any]:
     deps: dict[str, Any] = {
         "session": session,
         "session_cm": cm,
+        # DeployH-25: the handler's finally pops this to reset the tenant
+        # ContextVar; prevents warm-container cross-tenant leakage.
+        "_tenant_token": _tenant_token,
         "checkpoint_store": _S3CheckpointStore(s3, bucket=settings.ingest_bucket),
         "ledger_store": S3LedgerStore(s3),
         "ingest_bucket": settings.ingest_bucket,

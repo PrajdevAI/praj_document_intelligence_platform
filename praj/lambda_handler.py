@@ -260,6 +260,20 @@ def handler(event: Any, context: Any):
             try:
                 return _stage_dispatcher.dispatch(stage_name, payload, deps)
             finally:
+                # DeployH-25 (2026-12-01): reset the tenant ContextVar
+                # that build_deps set before opening the DB session.
+                # Without this, a warm Lambda container that serves
+                # another payload would inherit the previous invoke's
+                # tenant -- session_scope would appear to work but
+                # queries would be scoped to the wrong tenant.
+                if deps is not None:
+                    _tt = deps.get("_tenant_token")
+                    if _tt is not None:
+                        try:
+                            from praj.data.tenancy import reset_current_tenant
+                            reset_current_tenant(_tt)
+                        except Exception:  # noqa: BLE001, S110 — cleanup must not mask the stage error
+                            pass
                 if deps_cm is not None:
                     try:
                         deps_cm.__exit__(None, None, None)

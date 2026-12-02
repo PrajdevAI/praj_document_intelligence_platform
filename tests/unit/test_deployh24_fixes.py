@@ -26,6 +26,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
 import yaml
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -360,6 +361,95 @@ def test_global_rule_audit_migration_down_revision_points_at_0004():
 # =====================================================================
 # 5. IAM mirror consistency
 # =====================================================================
+
+
+# =====================================================================
+# DeployH-25: build_deps must set tenant ContextVar before session_scope
+# =====================================================================
+
+
+def test_build_deps_sets_tenant_context_before_opening_db_session(monkeypatch):
+    """DeployH-25 (2026-12-01): staging surfaced a RuntimeError from
+    session_scope's R2 invariant:
+        'session_scope() requires an active tenant on Postgres.'
+    build_deps opened a DB session via session_scope() BEFORE the
+    dispatcher's set_current_tenant fired, so the tenant ContextVar was
+    empty when session_scope checked it. This test guards the fix: the
+    tenant must be set before session_scope is called, and the token
+    must be returned on the deps dict so the handler can reset it."""
+    monkeypatch.setenv("AWS_EXECUTION_ENV", "AWS_Lambda_python3.12")
+    monkeypatch.setenv("PRAJ_INGEST_BUCKET", "praj-dev-ingest")
+
+    from praj.config import get_settings
+    get_settings.cache_clear()
+
+    import sys as _sys
+    _sys.modules.pop("praj.workflow.stage_deps", None)
+    import types as _types
+    fake_boto3 = _types.SimpleNamespace(client=lambda name: object())
+    monkeypatch.setitem(_sys.modules, "boto3", fake_boto3)
+
+    # Spy on session_scope: it must observe a non-empty tenant when entered.
+    from praj.data.tenancy import _current_tenant
+    observed_tenants: list[str | None] = []
+
+    class _SpyCM:
+        def __enter__(self):
+            observed_tenants.append(_current_tenant.get())
+            return object()
+
+        def __exit__(self, *_):
+            return None
+
+    monkeypatch.setattr("praj.data.db.session_scope", lambda: _SpyCM())
+
+    from praj.workflow.stage_deps import build_deps
+    payload = {"tenant_id": "t-deployh25",
+               "kind": "invoice", "document_id": "d",
+               "schema_version": 1, "attempt_no": 1}
+
+    _current_tenant.set("")  # ensure no leaked tenant from other tests
+    deps = build_deps("arrival", payload)
+
+    # session_scope saw the tenant we set via build_deps.
+    assert observed_tenants == ["t-deployh25"], (
+        f"DeployH-25: session_scope must observe payload tenant; got "
+        f"{observed_tenants}"
+    )
+    # Token is on deps so the handler can reset it.
+    assert deps.get("_tenant_token") is not None, (
+        "DeployH-25: _tenant_token must be present on deps for handler reset"
+    )
+    # Current tenant is now set in the ContextVar (reset happens in handler).
+    assert _current_tenant.get() == "t-deployh25"
+
+    # Cleanup for subsequent tests.
+    from praj.data.tenancy import reset_current_tenant
+    reset_current_tenant(deps["_tenant_token"])
+    get_settings.cache_clear()
+
+
+def test_build_deps_rejects_payload_without_tenant_id(monkeypatch):
+    """R2 defence-in-depth: build_deps must refuse an empty tenant_id.
+    dispatcher.validate_payload would normally reject the payload first,
+    but build_deps runs BEFORE dispatch; if validate were ever skipped
+    the DB session must still refuse to open with no tenant."""
+    monkeypatch.setenv("AWS_EXECUTION_ENV", "AWS_Lambda_python3.12")
+    from praj.config import get_settings
+    get_settings.cache_clear()
+
+    import sys as _sys
+    _sys.modules.pop("praj.workflow.stage_deps", None)
+    import types as _types
+    fake_boto3 = _types.SimpleNamespace(client=lambda name: object())
+    monkeypatch.setitem(_sys.modules, "boto3", fake_boto3)
+
+    from praj.workflow.stage_deps import build_deps
+    with pytest.raises(RuntimeError, match="tenant_id"):
+        build_deps("arrival", {"tenant_id": "", "kind": "invoice",
+                               "document_id": "d", "schema_version": 1,
+                               "attempt_no": 1})
+    get_settings.cache_clear()
 
 
 def test_app_lambda_json_still_mirrors_cfn_inline_textract_grant():
