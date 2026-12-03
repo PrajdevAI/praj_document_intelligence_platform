@@ -341,6 +341,175 @@ def test_completion_handler_output_is_slim():
     assert "blocks" not in parsed  # no inline blocks
 
 
+# ---------- DeployH-37: handler decoupled from JWT init -----------------
+
+
+def test_deployh37_completion_handler_runs_in_prod_without_jwt(monkeypatch):
+    """DeployH-37 (2026-12-03): the SNS completion Lambda is a backend
+    consumer -- it does not issue, verify, or carry any JWT authority.
+    Pre-fix, the PII-masking branch pulled ``praj.config.get_settings()``
+    whose JWT check raised ``RuntimeError: PRAJ_JWT_SECRET must be set
+    in prod`` when the Lambda had no PRAJ_JWT_SECRET_ARN env var. Fix
+    reads PRAJ_PII_DEFAULT_ON_KINDS directly.
+
+    This test simulates the exact prod env that reproduced the bug:
+    PRAJ_ENV=prod, no PRAJ_JWT_SECRET, no PRAJ_JWT_SECRET_ARN, and a
+    parse_pending checkpoint with kind="invoice" (triggers the branch).
+    Also monkeypatches praj.config.get_settings to raise if called --
+    the handler must NEVER reach it.
+    """
+    from praj.workflow import textract_completion_handler as tch
+    from praj.workflow.stages import _checkpoint
+
+    monkeypatch.setenv("PRAJ_ENV", "prod")
+    monkeypatch.delenv("PRAJ_JWT_SECRET", raising=False)
+    monkeypatch.delenv("PRAJ_JWT_SECRET_ARN", raising=False)
+    monkeypatch.delenv("PRAJ_DB_SECRET_ARN", raising=False)
+    monkeypatch.setenv("PRAJ_INGEST_BUCKET", "praj-ingest-dev")
+
+    # Hard fence: fail the test loudly if the handler reaches get_settings.
+    def _must_not_call(*a, **kw):
+        raise AssertionError(
+            "DeployH-37: textract_completion_handler must not call "
+            "praj.config.get_settings (would trigger JWT init)."
+        )
+    import praj.config as _cfg
+    monkeypatch.setattr(_cfg, "get_settings", _must_not_call)
+
+    store = InMemoryCheckpointStore()
+    set_current_tenant("t1")
+    _checkpoint.write(
+        store, "praj-ingest-dev",
+        tenant_id="t1", document_id="d-h37-nojwt", stage="parse_pending",
+        obj={
+            "task_token": "tok",
+            "textract_job_id": "j-h37",
+            "tenant_id": "t1",
+            "document_id": "d-h37-nojwt",
+            "kind": "invoice",  # triggers the PII-masking branch
+            "started_at": "now",
+        },
+    )
+    set_current_tenant(None)
+
+    event = {"Records": [{"Sns": {"Message": json.dumps({
+        "JobId": "j-h37", "Status": "SUCCEEDED",
+        "JobTag": "t1:d-h37-nojwt",
+    })}}]}
+    sfn = _FlakySfn()
+    result = tch.handler(event, None, clients=(_StubTextract(), sfn, store))
+    assert result["ok"] is True
+    assert len(sfn.success_calls) == 1
+
+
+def test_deployh37_pii_masking_still_fires_for_default_kinds(monkeypatch):
+    """DeployH-37 (2026-12-03): preserve PII-masking behaviour. The
+    default list must match praj/config.py:240
+    (invoice,bank_statement,payslip). With kind=invoice and a block
+    carrying an email in its text field, the completion handler must
+    emit a masked text in the stored parse checkpoint.
+    """
+    from praj.workflow import textract_completion_handler as tch
+    from praj.workflow.stages import _checkpoint
+    from praj.workflow.stages._checkpoint import checkpoint_uri
+
+    monkeypatch.setenv("PRAJ_INGEST_BUCKET", "praj-ingest-dev")
+    monkeypatch.delenv("PRAJ_PII_DEFAULT_ON_KINDS", raising=False)
+
+    class _TextractWithEmail:
+        def get_document_analysis(self, **kw):
+            return {"Blocks": [{
+                "Id": "b1", "BlockType": "WORD", "Page": 1,
+                "Text": "contact user@example.com for details",
+                "Geometry": {"BoundingBox":
+                             {"Left": 0, "Top": 0, "Width": 0.1, "Height": 0.02}},
+            }]}
+
+    store = InMemoryCheckpointStore()
+    set_current_tenant("t1")
+    _checkpoint.write(
+        store, "praj-ingest-dev",
+        tenant_id="t1", document_id="d-h37-mask", stage="parse_pending",
+        obj={
+            "task_token": "tok",
+            "textract_job_id": "j-h37-m",
+            "tenant_id": "t1",
+            "document_id": "d-h37-mask",
+            "kind": "invoice",
+            "started_at": "now",
+        },
+    )
+    set_current_tenant(None)
+
+    event = {"Records": [{"Sns": {"Message": json.dumps({
+        "JobId": "j-h37-m", "Status": "SUCCEEDED",
+        "JobTag": "t1:d-h37-mask",
+    })}}]}
+    sfn = _FlakySfn()
+    tch.handler(event, None, clients=(_TextractWithEmail(), sfn, store))
+
+    parse_uri = checkpoint_uri("praj-ingest-dev", "t1", "d-h37-mask", "parse")
+    assert parse_uri in store._data
+    stored = store._data[parse_uri]
+    assert stored["blocks"], "parse checkpoint must carry at least one block"
+    stored_text = stored["blocks"][0]["text"]
+    assert "user@example.com" not in stored_text, (
+        f"PII masking must redact the email; got text={stored_text!r}"
+    )
+
+
+def test_deployh37_pii_masking_skipped_when_env_overrides_kinds(monkeypatch):
+    """Operators can tune PII-masking via PRAJ_PII_DEFAULT_ON_KINDS.
+    Setting it to a list that excludes 'invoice' means an invoice-kind
+    doc is NOT masked -- the raw email survives unmasked. Guards the
+    env-override path against a future hardcode regression.
+    """
+    from praj.workflow import textract_completion_handler as tch
+    from praj.workflow.stages import _checkpoint
+    from praj.workflow.stages._checkpoint import checkpoint_uri
+
+    monkeypatch.setenv("PRAJ_INGEST_BUCKET", "praj-ingest-dev")
+    monkeypatch.setenv("PRAJ_PII_DEFAULT_ON_KINDS", "bank_statement,payslip")
+
+    class _TextractWithEmail:
+        def get_document_analysis(self, **kw):
+            return {"Blocks": [{
+                "Id": "b1", "BlockType": "WORD", "Page": 1,
+                "Text": "user@example.com",
+                "Geometry": {"BoundingBox":
+                             {"Left": 0, "Top": 0, "Width": 0.1, "Height": 0.02}},
+            }]}
+
+    store = InMemoryCheckpointStore()
+    set_current_tenant("t1")
+    _checkpoint.write(
+        store, "praj-ingest-dev",
+        tenant_id="t1", document_id="d-h37-nomask", stage="parse_pending",
+        obj={
+            "task_token": "tok",
+            "textract_job_id": "j-h37-nm",
+            "tenant_id": "t1",
+            "document_id": "d-h37-nomask",
+            "kind": "invoice",
+            "started_at": "now",
+        },
+    )
+    set_current_tenant(None)
+
+    event = {"Records": [{"Sns": {"Message": json.dumps({
+        "JobId": "j-h37-nm", "Status": "SUCCEEDED",
+        "JobTag": "t1:d-h37-nomask",
+    })}}]}
+    sfn = _FlakySfn()
+    tch.handler(event, None, clients=(_TextractWithEmail(), sfn, store))
+
+    parse_uri = checkpoint_uri("praj-ingest-dev", "t1", "d-h37-nomask", "parse")
+    stored = store._data[parse_uri]
+    assert stored["blocks"][0]["text"] == "user@example.com", (
+        "Env override must disable PII masking for kinds not in the list"
+    )
+
+
 # ---------- Review callback resiliency columns --------------------------
 
 

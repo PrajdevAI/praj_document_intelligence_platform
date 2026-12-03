@@ -205,9 +205,25 @@ def _process_one(
         # by the parse stage writer; absent → no masking.
         kind = pending.get("kind")
         if kind:
-            from ..config import get_settings
             from ..security import mask_blocks
-            if kind in get_settings().pii_default_on_kinds and blocks:
+            # DeployH-37 (2026-12-03): read PRAJ_PII_DEFAULT_ON_KINDS
+            # directly from env. The prior ``get_settings()`` call pulled
+            # in the full config hydration path -- including the JWT
+            # secret check at praj/config.py:202-206 -- which in prod
+            # raised ``RuntimeError: PRAJ_JWT_SECRET must be set in
+            # prod``. This Lambda is an internal SNS consumer, not an
+            # API gateway; it does not issue, verify, or carry any JWT
+            # authority. Decoupling from get_settings() removes the
+            # unnecessary JWT dependency without changing any external
+            # behaviour. Default list is kept byte-identical to the
+            # default at praj/config.py:240 so masking behaviour is
+            # unchanged when the env var is unset.
+            _pii_default = os.environ.get(
+                "PRAJ_PII_DEFAULT_ON_KINDS",
+                "invoice,bank_statement,payslip",
+            )
+            _pii_kinds = {p.strip() for p in _pii_default.split(",") if p.strip()}
+            if kind in _pii_kinds and blocks:
                 blocks = mask_blocks(blocks)
         checkpoint_uri_written = _checkpoint.write(
             store, bucket,
