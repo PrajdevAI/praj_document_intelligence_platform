@@ -366,6 +366,50 @@ def test_cfn_appfunction_env_wires_praj_stage_role_arn():
     assert "PRAJ_STAGE_ROLE_ARN" in env
 
 
+def test_deployh35_textract_sns_topic_name_begins_with_amazon_textract():
+    """DeployH-35 (2026-12-02): Amazon Textract's async publish layer
+    requires the SNS topic name to begin with the literal prefix
+    ``AmazonTextract``. If it does not, Textract silently drops every
+    publish on job completion -- the completion Lambda never fires,
+    and the SFN state machine hangs at ``waitForTaskToken`` until SFN's
+    own timeout. No error class surfaces because SNS::Publish returns
+    200 to Textract regardless.
+
+    Reference:
+      https://docs.aws.amazon.com/textract/latest/dg/api-async.html
+
+    This guard fails fast locally if someone renames the topic to a
+    non-conforming prefix. Pair with the logical-resource-id rule:
+    the LRI stays ``TextractCompletionTopic`` for internal consistency;
+    only the user-visible TopicName carries the AWS-required prefix.
+    """
+    tree = _cfn()
+    topic = tree["Resources"]["TextractCompletionTopic"]
+    topic_name_fn = topic["Properties"]["TopicName"]
+    # Topic name is !Sub "AmazonTextract-praj-${Env}-completion" --
+    # the Sub string literal must start with ``AmazonTextract``
+    # regardless of how ${Env} resolves.
+    if isinstance(topic_name_fn, dict):
+        # YAML short tags survive as {"Fn::Sub": "literal"} in the dict form.
+        sub_literal = topic_name_fn.get("Fn::Sub") or topic_name_fn.get("!Sub")
+    else:
+        sub_literal = topic_name_fn
+    assert isinstance(sub_literal, str), (
+        f"TextractCompletionTopic.TopicName must be a Sub literal string; "
+        f"got {type(topic_name_fn).__name__}: {topic_name_fn!r}"
+    )
+    assert sub_literal.startswith("AmazonTextract"), (
+        f"DeployH-35: TopicName Sub literal must begin with "
+        f"'AmazonTextract' or Textract silently drops the publish on "
+        f"async completion. Got: {sub_literal!r}"
+    )
+    # Encryption preserved -- KmsMasterKeyId must still point at the
+    # tenant CMK after any future rename.
+    assert topic["Properties"].get("KmsMasterKeyId"), (
+        "TextractCompletionTopic must remain KMS-encrypted"
+    )
+
+
 def test_deployh34_tenant_kms_key_does_not_grant_textract_service():
     """DeployH-34 (2026-12-02): regression-direction guard. The
     DeployH-33 probe (scripts/probe_textract_outputconfig.ps1) proved

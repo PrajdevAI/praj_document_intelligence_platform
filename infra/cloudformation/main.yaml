@@ -1988,8 +1988,28 @@ Resources:
   # SendTaskSuccess to resume the SFN waitForTaskToken.
   TextractCompletionTopic:
     Type: AWS::SNS::Topic
+    # DeployH-35 (2026-12-02): the SNS topic name MUST begin with the
+    # literal prefix ``AmazonTextract`` or Amazon Textract silently drops
+    # every publish on async-job completion. Documented here:
+    #   https://docs.aws.amazon.com/textract/latest/dg/api-async.html
+    # Pre-rename the topic was ``praj-${Env}-textract-completion`` --
+    # Textract never published, the completion Lambda never fired, and
+    # the staging SFN waited at ``waitForTaskToken`` until SFN's own
+    # timeout kicked in. No error surfaced because SNS::Publish returns
+    # 200 OK to Textract even when the topic name is non-conforming.
+    # The replacement name keeps the project naming suffix (praj-
+    # <env>-completion) after the required prefix.
+    #
+    # Changing TopicName triggers a replace (ARN changes). Downstream
+    # references (TextractCompletionSubscription at line ~2097,
+    # TextractCompletionPermission at line ~2112, TextractPublishRole
+    # sns:Publish Resource at line ~2016, and the AppFunction env var
+    # PRAJ_TEXTRACT_TOPIC_ARN at line 1249 + 2090) all use
+    # !Ref TextractCompletionTopic so CFN updates them transparently
+    # during the replacement. Encryption (KmsMasterKeyId on TenantKmsKey,
+    # line 1993) and tagging (prajai:env below) are preserved.
     Properties:
-      TopicName: !Sub "praj-${Env}-textract-completion"
+      TopicName: !Sub "AmazonTextract-praj-${Env}-completion"
       KmsMasterKeyId: !GetAtt TenantKmsKey.Arn
       Tags:
         - Key: prajai:env

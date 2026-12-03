@@ -32,7 +32,9 @@ kwargs = {
     },
     "FeatureTypes": ["TABLES", "FORMS"],
     "NotificationChannel": {
-        "SNSTopicArn": "arn:aws:sns:us-east-1:382876614179:praj-staging-textract-completion",
+        # DeployH-35 (2026-12-02): topic name must begin with
+        # ``AmazonTextract`` or Textract silently drops publish.
+        "SNSTopicArn": "arn:aws:sns:us-east-1:382876614179:AmazonTextract-praj-staging-completion",
         "RoleArn": "arn:aws:iam::382876614179:role/praj-staging-textract-publish",
     },
     "JobTag": job_tag,

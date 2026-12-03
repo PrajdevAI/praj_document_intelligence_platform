@@ -49,7 +49,9 @@ param(
 $ErrorActionPreference = "Stop"
 
 $ingestBucket = "praj-$Env-$Account-ingest"
-$snsTopicArn = "arn:aws:sns:${Region}:${Account}:praj-${Env}-textract-completion"
+# DeployH-35 (2026-12-02): topic name begins with ``AmazonTextract``
+# per the Textract async publish constraint.
+$snsTopicArn = "arn:aws:sns:${Region}:${Account}:AmazonTextract-praj-${Env}-completion"
 $publishRoleArn = "arn:aws:iam::${Account}:role/praj-${Env}-textract-publish"
 $clientReqToken = ([guid]::NewGuid().ToString("N"))  # 32-char hex, matches regex
 $jobTag = "${TenantId}:${clientReqToken}"
