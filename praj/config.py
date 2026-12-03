@@ -230,10 +230,19 @@ def get_settings() -> Settings:
         s3_endpoint_url=os.environ.get("PRAJ_S3_ENDPOINT_URL") or None,
         per_doc_spend_cap_cents=_get_int("PRAJ_PER_DOC_SPEND_CAP_CENTS", 50),
         max_extract_call_cost_cents=_get_int("PRAJ_MAX_EXTRACT_CALL_COST_CENTS", 20),
+        # DeployH-38 (2026-12-03): default advanced from
+        # anthropic.claude-3-haiku-20240307-v1:0 (EOL -- Bedrock returns
+        # ResourceNotFoundException "This model version has reached the
+        # end of its life") to the Haiku 4.5 cross-region inference
+        # profile. CFN wires this via PRAJ_BEDROCK_MODEL_ID from the
+        # BedrockModelId parameter (main.yaml AppFunction env). Keep the
+        # two literals byte-identical so the fallback-on-empty path
+        # matches the primary default.
         bedrock_model_id=_get(
-            "PRAJ_BEDROCK_MODEL_ID", "anthropic.claude-3-haiku-20240307-v1:0"
+            "PRAJ_BEDROCK_MODEL_ID",
+            "us.anthropic.claude-haiku-4-5-20251001-v1:0",
         )
-        or "anthropic.claude-3-haiku-20240307-v1:0",
+        or "us.anthropic.claude-haiku-4-5-20251001-v1:0",
         bedrock_region=_get("PRAJ_BEDROCK_REGION", "us-east-1") or "us-east-1",
         instructor_max_retries=_get_int("PRAJ_INSTRUCTOR_MAX_RETRIES", 1),
         pii_default_on_kinds=tuple(

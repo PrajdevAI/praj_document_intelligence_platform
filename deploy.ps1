@@ -611,7 +611,7 @@ function Resolve-Parameters {
             @{ Name='BedrockRegion'; Pattern='^[a-z]{2}-[a-z]+-[0-9]$';
                Hint='Region where Bedrock models are available. Console: Bedrock -> Model access -> top-right region switcher. Must match one of the Bedrock-enabled regions (us-east-1, us-west-2, etc.).' }
             @{ Name='BedrockModelId'; Pattern='^[A-Za-z0-9.\-]+:[0-9]+$|^[A-Za-z0-9.\-]+$|^arn:aws:bedrock:';
-               Hint='Bedrock model identifier. Console: Bedrock -> Model catalog -> click the model -> API request example shows the model id. Current default: anthropic.claude-3-haiku-20240307-v1:0. Access must be approved under Bedrock -> Model access.' }
+               Hint='Bedrock model identifier. Console: Bedrock -> Model catalog -> click the model -> API request example shows the model id. Current default: us.anthropic.claude-haiku-4-5-20251001-v1:0 (cross-region inference profile). Access must be approved under Bedrock -> Model access. Deprecated versions return ResourceNotFoundException "end of its life" -- see DeployH-38.' }
             @{ Name='Region'; Pattern='^[a-z]{2}-[a-z]+-[0-9]$';
                Hint='AWS region where the stack will be deployed. us-east-1 default. Must match the region where the artifact bucket, ECR repo, and RDS cluster live.' }
             @{ Name='CreateVpcEndpoints'; Pattern='^(true|false)$';

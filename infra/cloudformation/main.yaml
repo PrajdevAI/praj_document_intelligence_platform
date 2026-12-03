@@ -56,6 +56,24 @@ Parameters:
     Default: 20
     MinValue: 1
     Description: Pre-flight estimate for a single Bedrock extract call (cents).
+  # DeployH-38 (2026-12-03): Bedrock model identifier surfaced as a CFN
+  # parameter so operators can rotate deprecated model versions without a
+  # Lambda-image redeploy. Pre-this, deploy.ps1 validated a BedrockModelId
+  # value in params.*.json but the template had no matching Parameter, so
+  # the operator's value was silently discarded and the Lambda used the
+  # hardcoded praj/config.py default. Default below = Haiku 4.5 via the
+  # cross-region ``us.*`` inference profile shape, consistent with the
+  # AppStageExecutionRole BedrockInvokeTenantScoped grant (line 1152-1159)
+  # which pins Resource to inference-profile ARNs tagged for the tenant.
+  BedrockModelId:
+    Type: String
+    Default: "us.anthropic.claude-haiku-4-5-20251001-v1:0"
+    AllowedPattern: "^[A-Za-z0-9._\\-]+:[0-9]+$|^[A-Za-z0-9._\\-]+$|^arn:aws:bedrock:.+$"
+    Description: >
+      Bedrock model identifier or inference-profile id used by the extract
+      and recover stages. Exposed via PRAJ_BEDROCK_MODEL_ID on the Lambda.
+      Must be a model Bedrock is currently serving (deprecated versions
+      return ResourceNotFoundException with "end of its life").
   AuroraMinCapacity:
     Type: Number
     Default: 0.5
@@ -1269,6 +1287,11 @@ Resources:
           # the pre-flight estimate against the cap.
           PRAJ_PER_DOC_SPEND_CAP_CENTS: !Ref PerDocSpendCapCents
           PRAJ_MAX_EXTRACT_CALL_COST_CENTS: !Ref MaxExtractCallCostCents
+          # DeployH-38 (2026-12-03): Bedrock model id wired from the CFN
+          # parameter above. Lambda reads this at praj/config.py:233 and
+          # the extract/recover stages propagate it to Converse calls via
+          # BedrockExtractor._resolve_model_id.
+          PRAJ_BEDROCK_MODEL_ID: !Ref BedrockModelId
       LoggingConfig:
         LogFormat: JSON
         LogGroup: !Ref AppLogGroup

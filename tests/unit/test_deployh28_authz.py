@@ -366,6 +366,78 @@ def test_cfn_appfunction_env_wires_praj_stage_role_arn():
     assert "PRAJ_STAGE_ROLE_ARN" in env
 
 
+def test_deployh38_bedrock_model_id_default_is_not_eol():
+    """DeployH-38 (2026-12-03): the Python default for
+    settings.bedrock_model_id must NOT be the EOL'd Haiku 3
+    (anthropic.claude-3-haiku-20240307-v1:0 -- Bedrock returns
+    ResourceNotFoundException "This model version has reached the end
+    of its life"). The replacement default is the Haiku 4.5 cross-
+    region inference profile.
+    """
+    import os
+
+    import praj.config as _cfg
+    # Clear any override from a prior test so we exercise the real default.
+    saved = os.environ.pop("PRAJ_BEDROCK_MODEL_ID", None)
+    try:
+        _cfg.get_settings.cache_clear()
+        s = _cfg.get_settings()
+    finally:
+        if saved is not None:
+            os.environ["PRAJ_BEDROCK_MODEL_ID"] = saved
+        _cfg.get_settings.cache_clear()
+    assert s.bedrock_model_id != "anthropic.claude-3-haiku-20240307-v1:0", (
+        "DeployH-38: default model id must not be the EOL'd Haiku 3"
+    )
+    assert "claude-3-haiku-20240307" not in s.bedrock_model_id, (
+        f"DeployH-38: default model id must not reference the EOL'd Haiku 3 "
+        f"(got {s.bedrock_model_id!r})"
+    )
+    assert s.bedrock_model_id.startswith("us.anthropic.claude-haiku-"), (
+        f"DeployH-38: default must be a cross-region inference profile for "
+        f"a current Haiku; got {s.bedrock_model_id!r}"
+    )
+
+
+def test_deployh38_cfn_declares_bedrock_model_id_parameter_and_wires_env():
+    """DeployH-38 (2026-12-03): the CFN template must declare a
+    BedrockModelId Parameter and wire it as PRAJ_BEDROCK_MODEL_ID on
+    AppFunction. Pre-fix, deploy.ps1 validated the param in
+    params.*.json but the template had no matching Parameter, so the
+    operator's value was silently discarded and the Lambda used the
+    hardcoded praj/config.py default.
+    """
+    tree = _cfn()
+
+    # Parameter exists and defaults to a non-EOL model id.
+    params = tree.get("Parameters") or {}
+    assert "BedrockModelId" in params, (
+        "DeployH-38: CFN must declare a BedrockModelId Parameter so "
+        "params.*.json BedrockModelId values flow through to the Lambda"
+    )
+    default = params["BedrockModelId"].get("Default", "")
+    assert default and "claude-3-haiku-20240307" not in default, (
+        f"DeployH-38: BedrockModelId Default must not reference EOL'd "
+        f"Haiku 3; got {default!r}"
+    )
+
+    # AppFunction env maps PRAJ_BEDROCK_MODEL_ID from the parameter.
+    env = (
+        tree["Resources"]["AppFunction"]
+        ["Properties"]["Environment"]["Variables"]
+    )
+    assert "PRAJ_BEDROCK_MODEL_ID" in env, (
+        "DeployH-38: AppFunction must set PRAJ_BEDROCK_MODEL_ID "
+        "(praj/config.py:233 reads it)"
+    )
+    # _CfnLoader strips intrinsic tags to raw scalars; !Ref BedrockModelId
+    # becomes the string "BedrockModelId".
+    assert env["PRAJ_BEDROCK_MODEL_ID"] == "BedrockModelId", (
+        f"DeployH-38: PRAJ_BEDROCK_MODEL_ID must be !Ref BedrockModelId "
+        f"(got {env['PRAJ_BEDROCK_MODEL_ID']!r})"
+    )
+
+
 def test_deployh36_textract_publish_role_has_kms_grants_scoped_to_tenant_cmk():
     """DeployH-36 (2026-12-03): TextractPublishRole must carry
     kms:GenerateDataKey + kms:Decrypt on TenantKmsKey. The completion
