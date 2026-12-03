@@ -265,6 +265,32 @@ Resources:
             Condition:
               StringEquals:
                 aws:SourceAccount: !Sub "${AWS::AccountId}"
+          # DeployH-33 (2026-12-02): Amazon Textract's async pipeline
+          # (StartDocumentAnalysis -> JobId -> async process -> SNS)
+          # processes the source PDF in Textract's own infrastructure.
+          # The caller's kms:Decrypt grant on AppStageExecutionRole
+          # (line ~1174) covers the synchronous S3 read during the Start
+          # call, but when Textract later decrypts the held document to
+          # run OCR, it uses its own service principal. Without this
+          # grant the Start call returns InvalidS3ObjectException --
+          # Textract's canonical error for "can see the object metadata
+          # but cannot decrypt the body". aws:SourceAccount scopes the
+          # grant to this account's Textract service only (prevents
+          # confused-deputy via a cross-account Textract call).
+          # Reference:
+          # https://docs.aws.amazon.com/textract/latest/dg/kms-cmk.html
+          - Sid: AllowTextractDecryption
+            Effect: Allow
+            Principal:
+              Service: textract.amazonaws.com
+            Action:
+              - kms:Decrypt
+              - kms:GenerateDataKey
+              - kms:DescribeKey
+            Resource: "*"
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Sub "${AWS::AccountId}"
           # Deferred (DeployH-7 scope note). The RDS AuroraCluster at
           # line ~634 also references KmsKeyId=!GetAtt TenantKmsKey.Arn
           # for StorageEncrypted, but its resource is behind the

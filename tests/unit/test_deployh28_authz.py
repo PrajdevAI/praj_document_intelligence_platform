@@ -366,6 +366,55 @@ def test_cfn_appfunction_env_wires_praj_stage_role_arn():
     assert "PRAJ_STAGE_ROLE_ARN" in env
 
 
+def test_deployh33_tenant_kms_key_allows_textract_service_principal():
+    """DeployH-33 (2026-12-02): TenantKmsKey must grant the Textract
+    service principal kms:Decrypt. Textract's async pipeline processes
+    the source PDF in its own infrastructure under its service identity;
+    the caller's grant on AppStageExecutionRole covers only the
+    synchronous S3 read during StartDocumentAnalysis. Without this
+    resource-based grant the Start call returns the staging-observed
+    error::
+
+        Praj.ParseFailed: textract_failed:InvalidS3ObjectException
+
+    aws:SourceAccount must scope the grant to the stack account to
+    prevent cross-account Textract from using the key (confused-deputy).
+    """
+    tree = _cfn()
+    statements = (
+        tree["Resources"]["TenantKmsKey"]
+        ["Properties"]["KeyPolicy"]["Statement"]
+    )
+    textract_stmts = [
+        s for s in statements
+        if (s.get("Principal") or {}).get("Service") == "textract.amazonaws.com"
+    ]
+    assert textract_stmts, (
+        "TenantKmsKey must grant textract.amazonaws.com -- Textract async "
+        "processing fails with InvalidS3ObjectException otherwise."
+    )
+    assert len(textract_stmts) == 1, (
+        f"Expected exactly one Textract grant; got {len(textract_stmts)}"
+    )
+    stmt = textract_stmts[0]
+    assert stmt.get("Effect") == "Allow"
+    action = stmt.get("Action")
+    actions = action if isinstance(action, list) else [action]
+    assert "kms:Decrypt" in actions, (
+        f"Textract grant must include kms:Decrypt; got {actions}"
+    )
+    # Confused-deputy guard: must scope by aws:SourceAccount.
+    source_account = (
+        stmt.get("Condition", {})
+        .get("StringEquals", {})
+        .get("aws:SourceAccount")
+    )
+    assert source_account is not None, (
+        "Textract grant must scope by aws:SourceAccount to prevent "
+        "cross-account Textract from using this CMK (confused-deputy)."
+    )
+
+
 def test_app_stage_execution_json_mirror_matches_cfn_sid_set():
     """The app-stage-execution.json mirror must list the same Sid set
     as the CFN inline. Drift is a project-level defect."""
