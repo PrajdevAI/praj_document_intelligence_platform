@@ -366,6 +366,77 @@ def test_cfn_appfunction_env_wires_praj_stage_role_arn():
     assert "PRAJ_STAGE_ROLE_ARN" in env
 
 
+def test_deployh36_textract_publish_role_has_kms_grants_scoped_to_tenant_cmk():
+    """DeployH-36 (2026-12-03): TextractPublishRole must carry
+    kms:GenerateDataKey + kms:Decrypt on TenantKmsKey. The completion
+    topic is SSE-KMS encrypted; publishing to it needs the publisher to
+    generate a per-message data key under the CMK. Without this grant,
+    SNS Publish from Textract fails with KMSAccessDeniedException.
+
+    Scope invariants:
+      * Exactly one KMS statement.
+      * Resource is pinned to TenantKmsKey (no wildcard, no cross-key).
+      * Actions include BOTH kms:GenerateDataKey AND kms:Decrypt.
+      * The sibling sns:Publish statement is still present.
+    """
+    tree = _cfn()
+    policy = (
+        tree["Resources"]["TextractPublishRole"]
+        ["Properties"]["Policies"][0]
+    )
+    statements = policy["PolicyDocument"]["Statement"]
+
+    sns_pub = [
+        s for s in statements
+        if "sns:Publish" in (
+            [s.get("Action")] if isinstance(s.get("Action"), str)
+            else (s.get("Action") or [])
+        )
+    ]
+    assert sns_pub, "sns:Publish statement must remain on TextractPublishRole"
+
+    kms_stmts = [
+        s for s in statements
+        if any(
+            (a or "").startswith("kms:")
+            for a in (
+                [s.get("Action")] if isinstance(s.get("Action"), str)
+                else (s.get("Action") or [])
+            )
+        )
+    ]
+    assert len(kms_stmts) == 1, (
+        f"DeployH-36: expected exactly one KMS statement on "
+        f"TextractPublishRole; got {len(kms_stmts)}"
+    )
+    stmt = kms_stmts[0]
+    assert stmt.get("Effect") == "Allow"
+
+    action = stmt.get("Action")
+    actions = action if isinstance(action, list) else [action]
+    assert "kms:GenerateDataKey" in actions, (
+        f"DeployH-36: must grant kms:GenerateDataKey; got {actions}"
+    )
+    assert "kms:Decrypt" in actions, (
+        f"DeployH-36: must grant kms:Decrypt; got {actions}"
+    )
+    assert not any(a == "kms:*" or a.endswith("*") for a in actions), (
+        f"DeployH-36: KMS actions must be exactly enumerated (no wildcard); "
+        f"got {actions}"
+    )
+
+    # _CfnLoader strips CFN intrinsic tags to raw scalars, so
+    # ``!GetAtt TenantKmsKey.Arn`` lands here as the string
+    # "TenantKmsKey.Arn". ``!Ref TenantKmsKey`` would land as
+    # "TenantKmsKey" (no .Arn suffix), so the suffix is the
+    # unambiguous signal we have the GetAtt form.
+    resource = stmt.get("Resource")
+    assert resource == "TenantKmsKey.Arn", (
+        f"DeployH-36: KMS Resource must be !GetAtt TenantKmsKey.Arn "
+        f"(not !Ref, not a wildcard, not a different key); got {resource!r}"
+    )
+
+
 def test_deployh35_textract_sns_topic_name_begins_with_amazon_textract():
     """DeployH-35 (2026-12-02): Amazon Textract's async publish layer
     requires the SNS topic name to begin with the literal prefix

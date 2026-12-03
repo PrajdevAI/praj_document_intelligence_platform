@@ -2031,9 +2031,31 @@ Resources:
           PolicyDocument:
             Version: "2012-10-17"
             Statement:
-              - Effect: Allow
+              - Sid: PublishToCompletionTopic
+                Effect: Allow
                 Action: sns:Publish
                 Resource: !Ref TextractCompletionTopic
+              # DeployH-36 (2026-12-03): Textract assumes this role to
+              # publish the async-job completion notification. The target
+              # topic (TextractCompletionTopic) is SSE-KMS encrypted with
+              # TenantKmsKey (line 1993). Publishing to a CMK-encrypted
+              # SNS topic requires the publisher to generate a per-message
+              # data key under that CMK -- kms:GenerateDataKey -- and
+              # kms:Decrypt for the symmetric unwrap during the SNS write
+              # path. Without this grant, SNS Publish fails with
+              # KMSAccessDeniedException. The TenantKmsKey's existing
+              # AllowSnsEncryption statement (line 234-243) permits the
+              # sns service principal to use the key for delivery
+              # decryption but does NOT cover the publisher's encrypt
+              # path; the publisher's identity must carry the grant via
+              # its own IAM policy. Scoped to TenantKmsKey only -- no
+              # cross-key access, no wildcard.
+              - Sid: EncryptMessagesToCompletionTopic
+                Effect: Allow
+                Action:
+                  - kms:GenerateDataKey
+                  - kms:Decrypt
+                Resource: !GetAtt TenantKmsKey.Arn
 
   TextractCompletionLogGroup:
     Type: AWS::Logs::LogGroup
