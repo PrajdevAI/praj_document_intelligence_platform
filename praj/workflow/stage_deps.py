@@ -287,7 +287,19 @@ def build_deps(stage_name: str, payload: dict[str, Any]) -> dict[str, Any]:
         deps["textract_role_arn"] = settings.textract_role_arn
     if stage_name in ("extract", "recover"):
         from ..engines.bedrock_extractor import BedrockExtractor
-        deps["extractor"] = BedrockExtractor(_bedrock_client(_stage_session))
+        # DeployH-41 (2026-12-03): propagate tenant_id into the
+        # extractor so BedrockExtractor._resolve_model_id's H3 allowlist
+        # can find the per-tenant application inference profile in
+        # settings.tenant_inference_profiles. Pre-fix the constructor
+        # was called with the client only; tenant_id defaulted to ""
+        # and _resolve_model_id bailed to the global bedrock_model_id,
+        # silently invoking the system cross-region profile under IAM
+        # that only permits the tenant-tagged app profile ->
+        # AccessDeniedException.
+        deps["extractor"] = BedrockExtractor(
+            client=_bedrock_client(_stage_session),
+            tenant_id=payload.get("tenant_id") or "",
+        )
     if stage_name == "enqueue_review":
         deps["callback_token"] = payload.get("callback_token")
     # DeployH-23 (2026-12-01): K1 evidence-pack signing. The export_evidence

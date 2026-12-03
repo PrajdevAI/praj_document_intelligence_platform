@@ -305,17 +305,62 @@ class BedrockExtractor:
 
         ``tenant_inference_profiles`` is a ``{tenant_id: profile_or_model_id}``
         map. When the entry is a comma-separated list we pick the first; the
-        IAM guard-rail policy (see ``infra/iam/fargate-task.json``) is the
-        hard enforcement — this adapter is the defence-in-depth.
+        IAM guard-rail policy (see ``infra/iam/app-stage-execution.json``) is
+        the hard enforcement — this adapter is the defence-in-depth.
+
+        DeployH-41 (2026-12-03): fail-closed semantics. If the operator has
+        provisioned per-tenant routing (``tenant_inference_profiles`` is
+        non-empty) then every tenant that reaches this path MUST have an
+        entry, or the extractor raises ``ConfigError``. Pre-fix the method
+        fell back to ``settings.bedrock_model_id`` on miss, which under
+        DeployH-39/40's tenant-tagged IAM meant the call bypassed the
+        app-profile gate and hit ``AccessDeniedException`` on the system
+        cross-region inference profile. The fail-closed path surfaces the
+        misconfiguration at the stage boundary with a clear error, not
+        later as an opaque IAM denial. An empty map (dev / unit-test
+        default) still falls back to the global model id so test suites
+        that never touch H3 keep working.
         """
+        profiles = settings.tenant_inference_profiles or {}
         tid = self.tenant_id
+        # Empty map => the H3 mechanism is not provisioned in this env.
+        # Fall back to the global default (dev / unit-test path).
+        if not profiles:
+            return settings.bedrock_model_id
+        # Map populated but call has no tenant context: fail closed.
         if not tid:
-            return settings.bedrock_model_id
-        allowed = settings.tenant_inference_profiles.get(tid)
+            from ..errors import ConfigError
+            raise ConfigError(
+                "bedrock extractor: tenant_inference_profiles is "
+                "provisioned but BedrockExtractor.tenant_id is empty; "
+                "the stage dispatcher must pass tenant_id through "
+                "build_deps (see DeployH-41)."
+            )
+        # Map populated and tenant missing: fail closed. Do NOT fall back
+        # to the global model id -- that would silently bypass the
+        # tenant-tagged IAM gate and surface as AccessDeniedException.
+        allowed = profiles.get(tid)
         if not allowed:
-            return settings.bedrock_model_id
+            from ..errors import ConfigError
+            raise ConfigError(
+                f"bedrock extractor: tenant {tid!r} has no entry in "
+                f"tenant_inference_profiles (keys: "
+                f"{sorted(profiles)}); provision an application "
+                f"inference profile ARN for this tenant in the "
+                f"TenantInferenceProfiles CFN parameter."
+            )
         # Accept either a string or a comma-separated allowlist.
         if isinstance(allowed, str):
             first = allowed.split(",")[0].strip()
-            return first or settings.bedrock_model_id
-        return settings.bedrock_model_id
+            if first:
+                return first
+            from ..errors import ConfigError
+            raise ConfigError(
+                f"bedrock extractor: tenant_inference_profiles entry "
+                f"for {tid!r} is empty after parsing"
+            )
+        from ..errors import ConfigError
+        raise ConfigError(
+            f"bedrock extractor: tenant_inference_profiles entry for "
+            f"{tid!r} must be a string ARN; got {type(allowed).__name__}"
+        )

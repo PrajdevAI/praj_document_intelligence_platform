@@ -189,6 +189,255 @@ def test_tenant_inference_profile_direct_lookup(monkeypatch):
     )
     assert "tenant-t1" in ex._resolve_model_id(ex.settings)  # type: ignore[arg-type]
 
-    # When no override exists, falls back to the default model id.
+    # DeployH-41 (2026-12-03): fail-closed semantics. When the map is
+    # populated but the current tenant has no entry, the extractor
+    # MUST raise ConfigError rather than silently falling back to the
+    # global bedrock_model_id. Pre-fix the silent fallback meant the
+    # call bypassed the tenant-tagged app-profile IAM gate and
+    # surfaced later as AccessDeniedException.
+    import pytest
+
+    from praj.errors import ConfigError
     ex2 = BedrockExtractor(client=object(), tenant_id="unknown")
-    assert ex2._resolve_model_id(ex2.settings) == ex2.settings.bedrock_model_id  # type: ignore[union-attr]
+    with pytest.raises(ConfigError, match="no entry in tenant_inference_profiles"):
+        ex2._resolve_model_id(ex2.settings)  # type: ignore[union-attr]
+
+
+def test_deployh41_extract_stage_passes_tenant_profile_arn_to_converse(
+    monkeypatch, stub_client
+):
+    """DeployH-41 (2026-12-03): end-to-end regression exercising the
+    actual stage execution path.
+
+    lambda_handler.handler -> stage_dispatcher.dispatch -> extract._handler
+    -> BedrockExtractor.extract -> bedrock.converse(modelId=...)
+
+    Pre-fix, stage_deps.build_deps constructed BedrockExtractor without
+    passing tenant_id. The extractor's tenant_id defaulted to "" and
+    _resolve_model_id bailed to settings.bedrock_model_id (the global
+    cross-region profile), bypassing the tenant-tagged app-profile IAM
+    gate -> AccessDeniedException.
+
+    This test:
+      1. Sets PRAJ_TENANT_INFERENCE_PROFILES={"t-alpha":"<ARN>"} in env.
+      2. Builds deps via praj.workflow.stage_deps.build_deps with a
+         payload carrying tenant_id="t-alpha".
+      3. Replaces the extractor's client with a stub whose converse()
+         captures the modelId argument.
+      4. Invokes extract._handler through the real stage registry
+         (praj.workflow.stage_dispatcher.dispatch).
+      5. Asserts the captured modelId is the tenant's app-profile ARN,
+         NOT the global settings.bedrock_model_id.
+    """
+    import json as _json
+    import os
+
+    import pytest  # noqa: F401 -- kept for parity with sibling tests
+
+    from praj.config import get_settings
+    from praj.workflow.stage_dispatcher import register_stage
+    from praj.workflow.stages import extract as _extract_module
+    # Re-register in case a sibling test cleared the registry.
+    register_stage("extract", _extract_module._handler)
+    from praj.workflow.stages._checkpoint import InMemoryCheckpointStore
+
+    tenant_profile_arn = (
+        "arn:aws:bedrock:us-east-1:382876614179:"
+        "application-inference-profile/ijkzr4sn3ykt"
+    )
+
+    monkeypatch.setenv(
+        "PRAJ_TENANT_INFERENCE_PROFILES",
+        _json.dumps({"t-alpha": tenant_profile_arn}),
+    )
+    # Clear STAGE_ROLE_ARN so build_deps' AssumeRole path is skipped
+    # (dev/unit-test fallback).
+    monkeypatch.delenv("PRAJ_STAGE_ROLE_ARN", raising=False)
+    monkeypatch.setenv("PRAJ_INGEST_BUCKET", "praj-ingest-test")
+    get_settings.cache_clear()
+
+    # Set tenant ContextVar so session_scope (called via build_deps on
+    # a pg URL) isn't needed; _FakeCM below bypasses session scope.
+    from praj.data.tenancy import set_current_tenant
+    set_current_tenant("t-alpha")
+
+    class _FakeDialect:
+        name = "sqlite"
+    class _FakeBind:
+        dialect = _FakeDialect()
+    class _FakeSession:
+        def get_bind(self): return _FakeBind()
+    class _FakeCM:
+        def __enter__(self): return _FakeSession()
+        def __exit__(self, *_): return None
+
+    monkeypatch.setattr("praj.data.db.session_scope", lambda: _FakeCM())
+
+    # Capture-stub: records every modelId passed to converse().
+    from typing import Any as _Any
+    captured: dict[str, _Any] = {}
+
+    class _ConverseCapture:
+        def converse(self, **kwargs):
+            captured["modelId"] = kwargs.get("modelId")
+            return {
+                "output": {"message": {"role": "assistant", "content": [
+                    {"text": _happy_json()}
+                ]}},
+                "usage": {
+                    "inputTokens": 100, "outputTokens": 50,
+                    "totalTokens": 150,
+                },
+                "stopReason": "end_turn",
+                "metrics": {"latencyMs": 100},
+            }
+
+    # build_deps (production path) -> replace extractor.client with capture.
+    from praj.workflow.stage_deps import build_deps
+    payload = {
+        "tenant_id": "t-alpha",
+        "document_id": "d-h41",
+        "schema_version": 1,
+        "kind": "invoice",
+        "attempt_no": 1,
+        "recovery_attempted": [],
+        "non_human_attempts": 0,
+        "file_hash": "e" * 64,
+    }
+    deps = build_deps("extract", payload)
+    try:
+        # Seed a parse checkpoint the extract stage will read.
+        from praj.workflow.stages import _checkpoint
+        store: InMemoryCheckpointStore = InMemoryCheckpointStore()
+        _checkpoint.write(
+            store, "praj-ingest-test",
+            tenant_id="t-alpha", document_id="d-h41", stage="parse",
+            obj={"parser": "textract", "block_count": 1, "blocks": [
+                {"id": "b2", "page": 1, "text": "INV-123",
+                 "bbox": [0, 0, 0.1, 0.02], "kind": "WORD"},
+            ]},
+        )
+        deps_for_stage = dict(deps)
+        deps_for_stage["checkpoint_store"] = store
+        # Swap the real Bedrock client on the extractor for our capture.
+        deps_for_stage["extractor"].client = _ConverseCapture()
+        # Ledger required by extract._handler.
+        from praj.observability import CostLedger
+        deps_for_stage["ledger"] = CostLedger(
+            document_id="d-h41", tenant_id="t-alpha",
+            attempt_no=1, entries=[],
+        )
+
+        # Exercise the ACTUAL stage dispatch path.
+        from praj.workflow.stage_dispatcher import dispatch
+        # extract stage self-registers on import; already registered via
+        # the explicit extract module import above.
+        dispatch("extract", payload, deps=deps_for_stage)
+
+        # --- The core DeployH-41 assertion ---
+        assert captured.get("modelId") == tenant_profile_arn, (
+            f"DeployH-41: extractor must pass the tenant application "
+            f"inference profile ARN to Converse. Expected "
+            f"{tenant_profile_arn!r}, got {captured.get('modelId')!r}. "
+            f"If the captured value is the global settings.bedrock_"
+            f"model_id, build_deps lost the tenant_id (regression)."
+        )
+    finally:
+        cm = deps.get("session_cm")
+        if cm is not None:
+            import contextlib
+            with contextlib.suppress(Exception):
+                cm.__exit__(None, None, None)
+        set_current_tenant(None)
+        get_settings.cache_clear()
+        if os.environ.get("PRAJ_TENANT_INFERENCE_PROFILES"):
+            # monkeypatch.delenv handles the rest at test teardown.
+            pass
+
+
+def test_deployh41_extract_stage_fails_closed_when_tenant_missing(
+    monkeypatch, stub_client
+):
+    """DeployH-41 (2026-12-03): fail-closed guard in the stage path.
+    When PRAJ_TENANT_INFERENCE_PROFILES is populated but the payload's
+    tenant has no entry, extract._handler must surface the ConfigError
+    rather than silently falling back to the global model id (which
+    would bypass the tenant-tagged app-profile IAM gate).
+    """
+    import json as _json
+
+    import pytest
+
+    from praj.config import get_settings
+    from praj.errors import ConfigError
+    from praj.workflow.stage_dispatcher import register_stage
+    from praj.workflow.stages import extract as _extract_module
+    # Re-register in case a sibling test cleared the registry.
+    register_stage("extract", _extract_module._handler)
+    from praj.workflow.stages._checkpoint import InMemoryCheckpointStore
+
+    monkeypatch.setenv(
+        "PRAJ_TENANT_INFERENCE_PROFILES",
+        _json.dumps({"t-alpha": "arn:aws:bedrock:us-east-1:111:"
+                                "application-inference-profile/alpha"}),
+    )
+    monkeypatch.delenv("PRAJ_STAGE_ROLE_ARN", raising=False)
+    monkeypatch.setenv("PRAJ_INGEST_BUCKET", "praj-ingest-test")
+    get_settings.cache_clear()
+
+    from praj.data.tenancy import set_current_tenant
+    set_current_tenant("t-unknown")
+
+    class _FakeDialect:
+        name = "sqlite"
+    class _FakeBind:
+        dialect = _FakeDialect()
+    class _FakeSession:
+        def get_bind(self): return _FakeBind()
+    class _FakeCM:
+        def __enter__(self): return _FakeSession()
+        def __exit__(self, *_): return None
+
+    monkeypatch.setattr("praj.data.db.session_scope", lambda: _FakeCM())
+
+    from praj.workflow.stage_deps import build_deps
+    payload = {
+        "tenant_id": "t-unknown",
+        "document_id": "d-h41-miss",
+        "schema_version": 1,
+        "kind": "invoice",
+        "attempt_no": 1,
+        "recovery_attempted": [],
+        "non_human_attempts": 0,
+        "file_hash": "f" * 64,
+    }
+    deps = build_deps("extract", payload)
+    try:
+        from praj.workflow.stages import _checkpoint
+        store = InMemoryCheckpointStore()
+        _checkpoint.write(
+            store, "praj-ingest-test",
+            tenant_id="t-unknown", document_id="d-h41-miss", stage="parse",
+            obj={"parser": "textract", "block_count": 0, "blocks": []},
+        )
+        deps_for_stage = dict(deps)
+        deps_for_stage["checkpoint_store"] = store
+        deps_for_stage["extractor"].client = object()  # must never be called
+
+        from praj.observability import CostLedger
+        deps_for_stage["ledger"] = CostLedger(
+            document_id="d-h41-miss", tenant_id="t-unknown",
+            attempt_no=1, entries=[],
+        )
+
+        from praj.workflow.stage_dispatcher import dispatch
+        with pytest.raises(ConfigError, match="no entry in tenant_inference_profiles"):
+            dispatch("extract", payload, deps=deps_for_stage)
+    finally:
+        cm = deps.get("session_cm")
+        if cm is not None:
+            import contextlib
+            with contextlib.suppress(Exception):
+                cm.__exit__(None, None, None)
+        set_current_tenant(None)
+        get_settings.cache_clear()
