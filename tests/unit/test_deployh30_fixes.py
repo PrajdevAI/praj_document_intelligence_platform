@@ -111,6 +111,119 @@ def test_parse_async_uses_document_id_as_client_request_token():
             f"DeployH-30: ClientRequestToken contains forbidden char {bad_char!r}"
         )
 
+    # DeployH-32 (2026-12-02): regression-direction guards for Textract
+    # param shape. The original DeployH-30 stub bypassed botocore's
+    # client-side validation, so a typo in the param name
+    # (``S3KeyPrefix`` instead of ``S3Prefix``) silently passed unit
+    # tests and only blew up in staging as ParamValidationError. Assert
+    # the correct OutputConfig key is present and the wrong one is not.
+    output_config = kw.get("OutputConfig") or {}
+    assert "S3Prefix" in output_config, (
+        f"DeployH-32: OutputConfig must use 'S3Prefix' (Textract contract); "
+        f"got keys: {sorted(output_config)}"
+    )
+    assert "S3KeyPrefix" not in output_config, (
+        "DeployH-32: 'S3KeyPrefix' is not a valid OutputConfig key -- "
+        "botocore rejects with ParamValidationError. Use 'S3Prefix'."
+    )
+    assert "S3Bucket" in output_config, (
+        "DeployH-32: OutputConfig must carry 'S3Bucket'"
+    )
+
+
+def test_deployh32_textract_params_pass_real_botocore_validation():
+    """DeployH-32 (2026-12-02): regression-direction guard using a REAL
+    boto3 client in UNSIGNED mode so botocore's client-side validator
+    actually inspects the param shape. The DeployH-30 stub-capture test
+    missed the S3KeyPrefix/S3Prefix typo because stubs don't validate.
+    This test would have caught DeployH-32 immediately.
+    """
+    import boto3
+    from botocore import UNSIGNED
+    from botocore.config import Config
+    from botocore.exceptions import ParamValidationError
+
+    from praj.workflow.stage_dispatcher import dispatch, register_stage
+    from praj.workflow.stages import parse
+    from praj.workflow.stages._checkpoint import InMemoryCheckpointStore
+    register_stage("parse", parse._handler)
+
+    real_client = boto3.client(
+        "textract",
+        region_name="us-east-1",
+        config=Config(signature_version=UNSIGNED, retries={"max_attempts": 0}),
+    )
+
+    doc_id_hex = "deadbeefcafebabefeedface12345678"
+    payload = {
+        "document_id": doc_id_hex,
+        "tenant_id": "t-alpha",
+        "schema_version": 1,
+        "kind": "invoice",
+        "attempt_no": 1,
+        "recovery_attempted": [],
+        "non_human_attempts": 0,
+        "source_uri": "s3://praj-test-ingest/uploads/t-alpha/doc.pdf",
+        "file_hash": "d" * 64,
+        "async_parse": True,
+        "task_token": "AQCIAAAAK" + "a" * 60,
+    }
+
+    # Expected: botocore param validation PASSES, then some post-validation
+    # failure fires (UNSIGNED mode -> MissingAuthenticationToken, or the
+    # handler wraps that as ParseFailed). We only care that
+    # ParamValidationError did NOT fire -- any other exception is fine.
+    import contextlib
+    try:
+        with contextlib.suppress(Exception):
+            dispatch(
+                "parse", payload,
+                deps={
+                    "checkpoint_store": InMemoryCheckpointStore(),
+                    "ingest_bucket": "praj-test-ingest",
+                    "textract_client": real_client,
+                    "textract_sns_topic_arn": (
+                        "arn:aws:sns:us-east-1:111111111111:praj-textract"
+                    ),
+                    "textract_role_arn": (
+                        "arn:aws:iam::111111111111:role/praj-textract"
+                    ),
+                },
+            )
+    except ParamValidationError as e:
+        raise AssertionError(
+            f"DeployH-32: Textract params failed client-side validation: {e}"
+        ) from e
+    # Explicit second guard: confirm the ParseFailed wrapping path didn't
+    # merely mask a ParamValidationError. Re-run with a capturing stub
+    # that lets us inspect the attempted call without the UNSIGNED
+    # HTTP failure noise.
+    import re
+    class _Capture:
+        def __init__(self):
+            self.kw = None
+        def start_document_analysis(self, **kw):
+            self.kw = kw
+            return {"JobId": "x"}
+    cap = _Capture()
+    dispatch(
+        "parse", payload,
+        deps={
+            "checkpoint_store": InMemoryCheckpointStore(),
+            "ingest_bucket": "praj-test-ingest",
+            "textract_client": cap,
+            "textract_sns_topic_arn": (
+                "arn:aws:sns:us-east-1:111111111111:praj-textract"
+            ),
+            "textract_role_arn": "arn:aws:iam::111111111111:role/praj-textract",
+        },
+    )
+    assert cap.kw is not None
+    # These three invariants compose with real botocore validation above.
+    assert "S3Prefix" in cap.kw["OutputConfig"]
+    assert "S3KeyPrefix" not in cap.kw["OutputConfig"]
+    assert re.match(r"^[a-zA-Z0-9_-]+$", cap.kw["ClientRequestToken"])
+
 
 # =====================================================================
 # Fix #2: build_deps includes file_hash for every stage

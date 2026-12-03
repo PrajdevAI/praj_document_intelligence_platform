@@ -347,7 +347,7 @@ def test_global_rule_audit_migration_is_current_head():
         str(REPO_ROOT / "praj" / "data" / "migrations"),
     )
     script = ScriptDirectory.from_config(cfg)
-    assert script.get_current_head() == "0006_rls_permissive_fix"
+    assert script.get_current_head() == "0007_review_tasks_callback_token_text"
 
 
 def test_global_rule_audit_migration_down_revision_points_at_0004():

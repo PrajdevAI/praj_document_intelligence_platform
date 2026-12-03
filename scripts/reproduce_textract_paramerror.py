@@ -1,0 +1,57 @@
+"""Local reproducer for DeployH-32 Textract ParamValidationError.
+
+Replicates the exact params praj/workflow/stages/parse.py sends to
+textract.start_document_analysis, using a boto3 client in UNSIGNED
+mode so botocore still does client-side validation but the HTTP call
+never leaves the machine. If botocore raises ParamValidationError we
+get the full message locally, no deploy needed.
+"""
+from __future__ import annotations
+
+import boto3
+from botocore import UNSIGNED
+from botocore.config import Config
+from botocore.exceptions import ParamValidationError
+
+client = boto3.client(
+    "textract",
+    region_name="us-east-1",
+    config=Config(signature_version=UNSIGNED, retries={"max_attempts": 0}),
+)
+
+tenant_id = "t-alpha"
+document_id = "cd1f9c0ca82641fbb8e5c6552a8b0a6e"
+job_tag = f"{tenant_id}:{document_id}"
+output_prefix = f"checkpoints/{tenant_id}/{document_id}/textract_raw/"
+kwargs = {
+    "DocumentLocation": {
+        "S3Object": {
+            "Bucket": "praj-staging-382876614179-ingest",
+            "Name": f"uploads/{tenant_id}/e2e-b9d9ce12565e-e2e_invoice_a.pdf",
+        },
+    },
+    "FeatureTypes": ["TABLES", "FORMS"],
+    "NotificationChannel": {
+        "SNSTopicArn": "arn:aws:sns:us-east-1:382876614179:praj-staging-textract-completion",
+        "RoleArn": "arn:aws:iam::382876614179:role/praj-staging-textract-publish",
+    },
+    "JobTag": job_tag,
+    "OutputConfig": {
+        "S3Bucket": "praj-staging-382876614179-ingest",
+        # DeployH-32: this key is S3Prefix, NOT S3KeyPrefix.
+        "S3Prefix": output_prefix,
+    },
+    "ClientRequestToken": document_id,
+}
+
+try:
+    client.start_document_analysis(**kwargs)
+    print("REPRO: no ParamValidationError triggered client-side with these params")
+except ParamValidationError as e:
+    print("REPRO: HIT ParamValidationError:")
+    print(str(e))
+except Exception as e:  # noqa: BLE001 - diagnostic reproducer
+    print(
+        f"REPRO: param validation PASSED. Next-stage error: "
+        f"{type(e).__name__}: {str(e)[:200]}"
+    )

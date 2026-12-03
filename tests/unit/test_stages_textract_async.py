@@ -108,7 +108,10 @@ def test_parse_async_calls_textract_and_writes_pending_checkpoint():
     assert kw["NotificationChannel"]["SNSTopicArn"].startswith("arn:aws:sns:")
     assert kw["NotificationChannel"]["RoleArn"].startswith("arn:aws:iam:")
     assert kw["OutputConfig"]["S3Bucket"] == "praj-ingest-dev"
-    assert kw["OutputConfig"]["S3KeyPrefix"] == "checkpoints/t1/d-1/textract_raw/"
+    # DeployH-32 (2026-12-02): Textract's OutputConfig key is 'S3Prefix',
+    # not 'S3KeyPrefix'. The sibling DocumentLocation.S3Object uses
+    # 'Bucket'/'Name' -- confusing API.
+    assert kw["OutputConfig"]["S3Prefix"] == "checkpoints/t1/d-1/textract_raw/"
     assert kw["ClientRequestToken"]  # idempotency key present
 
     # parse_pending checkpoint carries the task token for the completion handler.

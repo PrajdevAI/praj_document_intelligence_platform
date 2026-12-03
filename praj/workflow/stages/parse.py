@@ -119,9 +119,18 @@ def _handler(payload: dict[str, Any], deps: Mapping[str, Any]) -> dict[str, Any]
             "RoleArn": role_arn,
         },
         "JobTag": job_tag,
+        # DeployH-32 (2026-12-02): Textract's OutputConfig key is
+        # ``S3Prefix``, NOT ``S3KeyPrefix``. Confusing API -- the sibling
+        # ``DocumentLocation.S3Object`` uses ``Bucket``+``Name`` while
+        # ``OutputConfig`` uses ``S3Bucket``+``S3Prefix``. The wrong key
+        # was rejected by botocore client-side with
+        #   Unknown parameter in OutputConfig: "S3KeyPrefix",
+        #   must be one of: S3Bucket, S3Prefix
+        # DeployH-30's regression test used a stub client that bypassed
+        # botocore validation, so the typo escaped unit tests.
         "OutputConfig": {
             "S3Bucket": bucket,
-            "S3KeyPrefix": output_prefix,
+            "S3Prefix": output_prefix,
         },
         # DeployH-30 (2026-12-02): ClientRequestToken must match the
         # Textract regex ^[a-zA-Z0-9-_]+$. Prior code used task_token[:64]
@@ -140,13 +149,26 @@ def _handler(payload: dict[str, Any], deps: Mapping[str, Any]) -> dict[str, Any]
     try:
         resp = textract.start_document_analysis(**kwargs) or {}
     except Exception as exc:
+        from botocore.exceptions import ParamValidationError
+
         from ...errors import ParseFailed
         code = "textract_failed"
         aws_code = None
         err = getattr(exc, "response", None)
         if isinstance(err, dict):
             aws_code = (err.get("Error") or {}).get("Code")
-        detail = aws_code or exc.__class__.__name__
+        # DeployH-32 (2026-12-02): botocore ParamValidationError fires
+        # BEFORE the HTTP call -- the message names the offending param
+        # (e.g. ``Unknown parameter in OutputConfig: "S3KeyPrefix"``)
+        # and contains no document text. Surfacing it in SFN cause means
+        # the next time a Textract param drifts the operator sees the
+        # exact param without running a local reproducer. ClientError
+        # messages (which may carry PII from Textract) stay suppressed --
+        # only the AWS error code is forwarded for those.
+        if isinstance(exc, ParamValidationError):
+            detail = f"ParamValidationError: {str(exc).splitlines()[-1][:200]}"
+        else:
+            detail = aws_code or exc.__class__.__name__
         raise ParseFailed(f"{code}:{detail}") from exc
     job_id = resp.get("JobId", "")
 
