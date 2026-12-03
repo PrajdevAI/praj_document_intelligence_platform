@@ -347,7 +347,7 @@ def test_global_rule_audit_migration_is_current_head():
         str(REPO_ROOT / "praj" / "data" / "migrations"),
     )
     script = ScriptDirectory.from_config(cfg)
-    assert script.get_current_head() == "0007_review_tasks_callback_token_text"
+    assert script.get_current_head() == "0007_callback_token_text"
 
 
 def test_global_rule_audit_migration_down_revision_points_at_0004():
@@ -407,6 +407,40 @@ def test_deployh31_rls_permissive_migration_shape():
     )
     # Must gate on Postgres (SQLite dev path is a no-op).
     assert "_is_postgres" in body
+
+
+def test_every_alembic_revision_id_fits_in_version_num_column():
+    """DeployH-32-followup (2026-12-02): Alembic's alembic_version.
+    version_num column is VARCHAR(32) by default. A revision id longer
+    than 32 chars runs the migration body successfully but fails the
+    UPDATE alembic_version at the end of the transaction with::
+
+        psycopg.errors.StringDataRightTruncation:
+          value too long for type character varying(32)
+
+    Staging deploy of DeployH-32 hit this because
+    '0007_review_tasks_callback_token_text' is 37 chars. Renamed to
+    '0007_callback_token_text' (24 chars). This guard scans every
+    on-disk migration and fails fast in local pytest if a new one
+    overflows.
+    """
+    import re
+    versions = REPO_ROOT / "praj" / "data" / "migrations" / "versions"
+    pattern = re.compile(r'^revision:\s*str\s*=\s*"([^"]+)"', re.MULTILINE)
+    overflowing: list[tuple[str, int]] = []
+    for mig in sorted(versions.glob("*.py")):
+        if mig.name.startswith("__"):
+            continue
+        body = mig.read_text(encoding="utf-8")
+        m = pattern.search(body)
+        assert m, f"{mig.name} has no `revision: str = \"...\"` declaration"
+        rev_id = m.group(1)
+        if len(rev_id) > 32:
+            overflowing.append((mig.name, len(rev_id)))
+    assert not overflowing, (
+        f"Alembic revision ids must fit in VARCHAR(32). Offending: "
+        f"{overflowing}. Rename or raise version_num length in env.py."
+    )
 
 
 # =====================================================================

@@ -112,8 +112,8 @@ def test_alembic_upgrade_head_sqlite(monkeypatch):
 
         script = ScriptDirectory.from_config(cfg)
         # DeployH-32 (2026-12-02): head advanced by
-        # 0007_review_tasks_callback_token_text.
-        assert script.get_current_head() == "0007_review_tasks_callback_token_text"
+        # 0007_callback_token_text.
+        assert script.get_current_head() == "0007_callback_token_text"
 
         # Both constraints visible when queried.
         from sqlalchemy import create_engine, inspect

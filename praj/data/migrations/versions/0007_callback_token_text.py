@@ -1,6 +1,6 @@
 """DeployH-32 -- widen review_tasks.callback_token from VARCHAR(128) to TEXT.
 
-Revision ID: 0007_review_tasks_callback_token_text
+Revision ID: 0007_callback_token_text
 Revises: 0006_rls_permissive_fix
 Create Date: 2026-12-02
 
@@ -35,7 +35,7 @@ from collections.abc import Sequence
 import sqlalchemy as sa
 from alembic import op
 
-revision: str = "0007_review_tasks_callback_token_text"
+revision: str = "0007_callback_token_text"
 down_revision: str | None = "0006_rls_permissive_fix"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
