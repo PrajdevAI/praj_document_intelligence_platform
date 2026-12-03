@@ -254,6 +254,19 @@ def test_deployh41_extract_stage_passes_tenant_profile_arn_to_converse(
     # (dev/unit-test fallback).
     monkeypatch.delenv("PRAJ_STAGE_ROLE_ARN", raising=False)
     monkeypatch.setenv("PRAJ_INGEST_BUCKET", "praj-ingest-test")
+    # DeployH-41 CI fix: build_deps' _legacy_client path calls
+    # boto3.client(...) which requires a default region and some
+    # credentials even if no network call is made. On a dev laptop
+    # ~/.aws/config supplies these; in GitHub Actions they are
+    # absent -> NoRegionError. Set dummy values so the client is
+    # constructible. The test never makes a real AWS call because
+    # we replace extractor.client with _ConverseCapture below.
+    monkeypatch.setenv("AWS_DEFAULT_REGION", "us-east-1")
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "testing")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "testing")
+    monkeypatch.setenv("AWS_SESSION_TOKEN", "testing")
+    monkeypatch.setenv("AWS_SECURITY_TOKEN", "testing")
+    monkeypatch.delenv("AWS_PROFILE", raising=False)
     get_settings.cache_clear()
 
     # Set tenant ContextVar so session_scope (called via build_deps on
@@ -383,6 +396,13 @@ def test_deployh41_extract_stage_fails_closed_when_tenant_missing(
     )
     monkeypatch.delenv("PRAJ_STAGE_ROLE_ARN", raising=False)
     monkeypatch.setenv("PRAJ_INGEST_BUCKET", "praj-ingest-test")
+    # DeployH-41 CI fix (see sibling test above for rationale).
+    monkeypatch.setenv("AWS_DEFAULT_REGION", "us-east-1")
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "testing")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "testing")
+    monkeypatch.setenv("AWS_SESSION_TOKEN", "testing")
+    monkeypatch.setenv("AWS_SECURITY_TOKEN", "testing")
+    monkeypatch.delenv("AWS_PROFILE", raising=False)
     get_settings.cache_clear()
 
     from praj.data.tenancy import set_current_tenant
