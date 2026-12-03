@@ -334,8 +334,10 @@ def test_bedrock_extractor_omits_guardrail_config_when_unset(monkeypatch):
 
 
 def test_global_rule_audit_migration_is_current_head():
-    """DeployH-24 (4): 0005_global_rule_audit_revoke must be the Alembic
-    head so deploy.ps1 Invoke-Migrations advances through it."""
+    """DeployH-31 (2026-12-02): head advanced to 0006_rls_permissive_fix
+    (converts tenant_isolation_<tbl> from RESTRICTIVE to PERMISSIVE so
+    INSERTs stop failing RLS). deploy.ps1 Invoke-Migrations must walk
+    the chain through this revision."""
     from alembic.config import Config
     from alembic.script import ScriptDirectory
 
@@ -345,7 +347,7 @@ def test_global_rule_audit_migration_is_current_head():
         str(REPO_ROOT / "praj" / "data" / "migrations"),
     )
     script = ScriptDirectory.from_config(cfg)
-    assert script.get_current_head() == "0005_global_rule_audit_revoke"
+    assert script.get_current_head() == "0006_rls_permissive_fix"
 
 
 def test_global_rule_audit_migration_down_revision_points_at_0004():
@@ -356,6 +358,55 @@ def test_global_rule_audit_migration_down_revision_points_at_0004():
     assert 'revision: str = "0005_global_rule_audit_revoke"' in body
     assert "_is_postgres" in body
     assert "REVOKE SELECT ON global_rule_audit FROM PUBLIC" in body
+
+
+def test_deployh31_rls_permissive_migration_shape():
+    """DeployH-31 (2026-12-02): 0006 must drop + recreate every
+    tenant_isolation_<tbl> as PERMISSIVE. RESTRICTIVE-only policies
+    with no sibling PERMISSIVE policy deny all access per Postgres RLS
+    semantics -- that was the DeployH-30 staging deploy failure:
+
+        new row violates row-level security policy for table "documents"
+
+    This regression guards against a later migration flipping back to
+    AS RESTRICTIVE (which would re-break every INSERT) and against the
+    chain pointer slipping away from 0005.
+    """
+    mig = (
+        REPO_ROOT
+        / "praj"
+        / "data"
+        / "migrations"
+        / "versions"
+        / "0006_rls_permissive_fix.py"
+    )
+    body = mig.read_text(encoding="utf-8")
+    assert 'revision: str = "0006_rls_permissive_fix"' in body
+    assert (
+        'down_revision: str | None = "0005_global_rule_audit_revoke"' in body
+    )
+    assert "AS PERMISSIVE" in body, (
+        "0006 must recreate tenant_isolation_<tbl> as PERMISSIVE"
+    )
+    # Every tenant-scoped table must be covered.
+    for tbl in (
+        "documents",
+        "raw_layers",
+        "extractions",
+        "corrections",
+        "labeled_files",
+        "compiled_prompts",
+        "review_tasks",
+        "cost_per_doc",
+    ):
+        assert tbl in body, f"0006 missing tenant table {tbl!r}"
+    # The WITH CHECK expression must remain tenant-scoped so
+    # cross-tenant inserts are still rejected.
+    assert (
+        "tenant_id = current_setting('praj.tenant_id', true)" in body
+    )
+    # Must gate on Postgres (SQLite dev path is a no-op).
+    assert "_is_postgres" in body
 
 
 # =====================================================================

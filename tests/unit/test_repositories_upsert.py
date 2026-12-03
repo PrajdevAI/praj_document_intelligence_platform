@@ -111,8 +111,8 @@ def test_alembic_upgrade_head_sqlite(monkeypatch):
         command.upgrade(cfg, "head")
 
         script = ScriptDirectory.from_config(cfg)
-        # DeployH-24 (2026-12-01): head advanced by 0005_global_rule_audit_revoke.
-        assert script.get_current_head() == "0005_global_rule_audit_revoke"
+        # DeployH-31 (2026-12-02): head advanced by 0006_rls_permissive_fix.
+        assert script.get_current_head() == "0006_rls_permissive_fix"
 
         # Both constraints visible when queried.
         from sqlalchemy import create_engine, inspect
