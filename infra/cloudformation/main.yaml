@@ -1174,19 +1174,66 @@ Resources:
                 Condition:
                   StringEquals:
                     "s3:RequestObjectTag/prajai:tenant": "${aws:PrincipalTag/tenant_id}"
-              # Bedrock on tenant-tagged inference profiles. The
-              # inference-profile resource is tagged with prajai:tenant
-              # by the tenant-provisioning runbook; the H3 per-tenant
-              # allowlist in BedrockExtractor._resolve_model_id is
-              # defence-in-depth.
-              - Sid: BedrockInvokeTenantScoped
+              # DeployH-39 (2026-12-03): Bedrock Converse / InvokeModel
+              # on a tenant-scoped APPLICATION inference profile, with
+              # defence-in-depth on the underlying resources the profile
+              # fans out to. Three isolation axes:
+              #
+              #   (a) The application inference profile itself is tagged
+              #       prajai:tenant=<tenant> by the tenant-provisioning
+              #       runbook. StringEquals on aws:ResourceTag /
+              #       prajai:tenant vs. aws:PrincipalTag/tenant_id is
+              #       the tenant gate.
+              #
+              #   (b) When Bedrock routes the Converse call through the
+              #       app profile to a system cross-region inference
+              #       profile or a regional foundation model, the
+              #       bedrock:InferenceProfileArn condition key on the
+              #       underlying grant pins the call to an app profile
+              #       owned by this stack account -- a direct
+              #       foundation-model invocation (bypassing the app
+              #       profile) is rejected because the condition does
+              #       not evaluate.
+              #
+              #   (c) BedrockExtractor._resolve_model_id's H3 allowlist
+              #       is the in-handler defence-in-depth.
+              #
+              # Pre-DeployH-39 the single BedrockInvokeTenantScoped
+              # statement covered inference-profile/* only (not
+              # application-inference-profile/*) and only
+              # bedrock:InvokeModel (our extractor calls converse()).
+              # Both gaps closed below.
+              - Sid: BedrockInvokeTenantAppProfile
                 Effect: Allow
-                Action: bedrock:InvokeModel
+                Action:
+                  - bedrock:InvokeModel
+                  - bedrock:Converse
                 Resource:
-                  - !Sub "arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:inference-profile/*"
+                  - !Sub "arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:application-inference-profile/*"
                 Condition:
                   StringEquals:
                     "aws:ResourceTag/prajai:tenant": "${aws:PrincipalTag/tenant_id}"
+              - Sid: BedrockInvokeUnderlyingModelsViaAppProfile
+                Effect: Allow
+                Action:
+                  - bedrock:InvokeModel
+                  - bedrock:Converse
+                Resource:
+                  # System cross-region inference profiles (e.g. "us.*").
+                  - !Sub "arn:${AWS::Partition}:bedrock:*:*:inference-profile/*"
+                  # Foundation models the system / app profile fans out
+                  # to (account segment empty per AWS ARN format).
+                  - !Sub "arn:${AWS::Partition}:bedrock:*::foundation-model/*"
+                Condition:
+                  # The call must route through an application inference
+                  # profile owned by this stack account. The stack-local
+                  # app profile is the only path that satisfies statement
+                  # BedrockInvokeTenantAppProfile above, so this
+                  # condition transitively ties underlying-model calls
+                  # to the tenant tag without duplicating the tag check.
+                  StringLike:
+                    "bedrock:InferenceProfileArn":
+                      !Sub "arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:application-inference-profile/*"
               # KMS sign/verify on the evidence signing key (tagged
               # prajai:purpose=evidence-sign). Tenant tag enforced by
               # the key's own resource policy; this is the caller grant.

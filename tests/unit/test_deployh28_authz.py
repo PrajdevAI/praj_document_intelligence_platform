@@ -337,8 +337,15 @@ def test_app_stage_execution_role_has_tenant_conditional_perms():
         ["PolicyDocument"]["Statement"]
     )
     sids = {s.get("Sid"): s for s in stmts}
+    # DeployH-39 (2026-12-03): BedrockInvokeTenantScoped was split into
+    # BedrockInvokeTenantAppProfile (application-inference-profile,
+    # tenant-tagged) + BedrockInvokeUnderlyingModelsViaAppProfile
+    # (foundation models + system inference profiles, pinned via
+    # bedrock:InferenceProfileArn to this stack account's app profile).
     for required_sid in ("S3ListBucketPrefixScoped", "S3ReadTenantTagged",
-                         "S3WriteRequireTenantTag", "BedrockInvokeTenantScoped",
+                         "S3WriteRequireTenantTag",
+                         "BedrockInvokeTenantAppProfile",
+                         "BedrockInvokeUnderlyingModelsViaAppProfile",
                          "KmsSignEvidencePack", "KmsDataKey",
                          "TextractAsyncParse", "ComprehendDetectPii"):
         assert required_sid in sids, (
@@ -364,6 +371,109 @@ def test_cfn_appfunction_env_wires_praj_stage_role_arn():
         ["Properties"]["Environment"]["Variables"]
     )
     assert "PRAJ_STAGE_ROLE_ARN" in env
+
+
+def test_deployh39_bedrock_app_profile_grant_preserves_tenant_isolation():
+    """DeployH-39 (2026-12-03): the Bedrock grant on
+    AppStageExecutionRole must carry TWO statements:
+
+      a) BedrockInvokeTenantAppProfile:
+         - Action includes bedrock:InvokeModel AND bedrock:Converse
+         - Resource is the application-inference-profile ARN pattern
+           scoped to this stack's Region+AccountId
+         - Condition.StringEquals.aws:ResourceTag/prajai:tenant ==
+           ${aws:PrincipalTag/tenant_id}  (the tenant gate)
+
+      b) BedrockInvokeUnderlyingModelsViaAppProfile:
+         - Action includes bedrock:InvokeModel AND bedrock:Converse
+         - Resource covers system inference profiles and foundation
+           models with cross-region shapes
+         - Condition.StringLike.bedrock:InferenceProfileArn pins the
+           call to an application-inference-profile in this account
+
+    Failing fast if either statement is weakened or dropped.
+    """
+    tree = _cfn()
+    stmts = (
+        tree["Resources"]["AppStageExecutionRole"]
+        ["Properties"]["Policies"][0]
+        ["PolicyDocument"]["Statement"]
+    )
+    sids = {s.get("Sid"): s for s in stmts}
+
+    # ---- (a) Tenant-tagged application-inference-profile gate ----
+    app = sids.get("BedrockInvokeTenantAppProfile")
+    assert app is not None, "DeployH-39: BedrockInvokeTenantAppProfile missing"
+    actions = app.get("Action") or []
+    actions = actions if isinstance(actions, list) else [actions]
+    assert "bedrock:InvokeModel" in actions
+    assert "bedrock:Converse" in actions, (
+        "DeployH-39: bedrock:Converse must be granted (extractor calls converse())"
+    )
+    resource = app.get("Resource")
+    resource_list = resource if isinstance(resource, list) else [resource]
+    assert any(
+        "application-inference-profile" in (r or "") for r in resource_list
+    ), (
+        f"DeployH-39: Resource must target application-inference-profile; "
+        f"got {resource!r}"
+    )
+    assert not any(
+        "application-inference-profile" not in (r or "") for r in resource_list
+    ), (
+        f"DeployH-39: tenant-gated statement must ONLY target "
+        f"application-inference-profile (no wildcard-slip); got {resource!r}"
+    )
+    tag_cond = (
+        app.get("Condition", {})
+        .get("StringEquals", {})
+        .get("aws:ResourceTag/prajai:tenant")
+    )
+    assert "PrincipalTag/tenant_id" in str(tag_cond), (
+        f"DeployH-39: tenant tag condition missing or weakened; got {tag_cond!r}"
+    )
+
+    # ---- (b) Underlying resources, pinned via InferenceProfileArn ----
+    under = sids.get("BedrockInvokeUnderlyingModelsViaAppProfile")
+    assert under is not None, (
+        "DeployH-39: BedrockInvokeUnderlyingModelsViaAppProfile missing"
+    )
+    actions = under.get("Action") or []
+    actions = actions if isinstance(actions, list) else [actions]
+    assert "bedrock:InvokeModel" in actions
+    assert "bedrock:Converse" in actions
+    resources = under.get("Resource") or []
+    resources = resources if isinstance(resources, list) else [resources]
+    joined = " ".join(resources)
+    assert "foundation-model/" in joined, (
+        f"DeployH-39: underlying grant must cover foundation-model resources; "
+        f"got {resources!r}"
+    )
+    assert "inference-profile/" in joined, (
+        f"DeployH-39: underlying grant must cover system inference profiles; "
+        f"got {resources!r}"
+    )
+    # Must NOT include application-inference-profile here -- that is
+    # exclusively covered by the tenant-tagged statement (a).
+    assert "application-inference-profile" not in joined, (
+        f"DeployH-39: underlying grant must NOT include "
+        f"application-inference-profile (tenant tag check lives in "
+        f"statement (a)); got {resources!r}"
+    )
+    ip_cond = (
+        under.get("Condition", {})
+        .get("StringLike", {})
+        .get("bedrock:InferenceProfileArn")
+    )
+    assert ip_cond is not None, (
+        "DeployH-39: underlying grant must condition on "
+        "bedrock:InferenceProfileArn so direct foundation-model calls "
+        "bypassing an app profile are rejected"
+    )
+    assert "application-inference-profile" in str(ip_cond), (
+        f"DeployH-39: InferenceProfileArn condition must pin to an "
+        f"application-inference-profile ARN; got {ip_cond!r}"
+    )
 
 
 def test_deployh38_bedrock_model_id_default_is_not_eol():

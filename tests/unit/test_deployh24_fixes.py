@@ -609,6 +609,14 @@ def test_cfn_app_stage_role_write_conditions_use_principaltag():
         ["Properties"]["Policies"][0]
         ["PolicyDocument"]["Statement"]
     )
+    # DeployH-39 (2026-12-03): the single BedrockInvokeTenantScoped
+    # statement was split into BedrockInvokeTenantAppProfile (tenant-
+    # tagged app-profile gate) + BedrockInvokeUnderlyingModelsViaApp
+    # Profile (path-conditioned on bedrock:InferenceProfileArn). The
+    # tenant-tag check now lives on the first statement only; the
+    # second uses a different (equally strong) isolation axis.
+    # Anchor on Sid so this test asserts the right statement's
+    # condition and DeployH-24's tenant-tag invariant stays intact.
     s3_put_cond_value = None
     bedrock_cond_value = None
     for s in stage_statements:
@@ -620,7 +628,7 @@ def test_cfn_app_stage_role_write_conditions_use_principaltag():
                 .get("StringEquals", {})
                 .get("s3:RequestObjectTag/prajai:tenant")
             )
-        if "bedrock:InvokeModel" in actions:
+        if s.get("Sid") == "BedrockInvokeTenantAppProfile":
             bedrock_cond_value = (
                 s.get("Condition", {})
                 .get("StringEquals", {})
@@ -631,7 +639,7 @@ def test_cfn_app_stage_role_write_conditions_use_principaltag():
         "AppStageExecutionRole missing s3:PutObject statement"
     )
     assert bedrock_cond_value is not None, (
-        "AppStageExecutionRole missing bedrock:InvokeModel statement"
+        "AppStageExecutionRole missing BedrockInvokeTenantAppProfile statement"
     )
 
     for cond_name, cond_value in (
