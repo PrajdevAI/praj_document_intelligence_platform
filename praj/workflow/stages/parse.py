@@ -110,7 +110,35 @@ def _handler(payload: dict[str, Any], deps: Mapping[str, Any]) -> dict[str, Any]
         raise ValueError("async parse requires payload['task_token'] from SFN")
 
     job_tag = f"{tenant_id}:{document_id}"
-    output_prefix = f"checkpoints/{tenant_id}/{document_id}/textract_raw/"
+    # DeployH-34 (2026-12-02): OutputConfig deliberately omitted.
+    # Textract writes its OutputConfig result to S3 under its own
+    # service identity, which requires a kms:Encrypt/GenerateDataKey
+    # grant on the CMK that encrypts the destination bucket. We do NOT
+    # consume that S3 write anywhere -- textract_completion_handler.py
+    # at line 105 paginates `get_document_analysis(JobId=...)` via the
+    # Textract API. The OutputConfig was vestigial.
+    #
+    # Impact on tenant isolation: NONE. The JobId is known only to
+    # this pipeline (returned from StartDocumentAnalysis, stored in
+    # parse_pending.json); the completion handler re-fetches results
+    # via the Textract API under its own IAM-scoped role; tenant
+    # routing is preserved via the JobTag (`tenant_id:document_id`)
+    # and the parse_pending snapshot's tenant_id field.
+    #
+    # Impact on IAM: narrows the CMK blast radius. Previously we were
+    # considering granting textract.amazonaws.com kms:Decrypt +
+    # GenerateDataKey + DescribeKey on TenantKmsKey (DeployH-33
+    # proposal, probe-disproven and reverted). No such grant needed
+    # now. The caller's kms:Decrypt on AppStageExecutionRole covers
+    # the synchronous S3 read during the Start call.
+    #
+    # Root cause confirmation: scripts/probe_textract_outputconfig.ps1
+    # ran twice -- without OutputConfig succeeded (JobId returned),
+    # with OutputConfig failed with InvalidS3ObjectException. The
+    # error is Textract's canonical signal for "I can read the source
+    # but cannot write the output" when the destination bucket is
+    # CMK-encrypted and the Textract service principal lacks encrypt
+    # permission on that CMK.
     kwargs = {
         "DocumentLocation": {"S3Object": {"Bucket": src_bucket, "Name": src_key}},
         "FeatureTypes": ["TABLES", "FORMS"],
@@ -119,19 +147,6 @@ def _handler(payload: dict[str, Any], deps: Mapping[str, Any]) -> dict[str, Any]
             "RoleArn": role_arn,
         },
         "JobTag": job_tag,
-        # DeployH-32 (2026-12-02): Textract's OutputConfig key is
-        # ``S3Prefix``, NOT ``S3KeyPrefix``. Confusing API -- the sibling
-        # ``DocumentLocation.S3Object`` uses ``Bucket``+``Name`` while
-        # ``OutputConfig`` uses ``S3Bucket``+``S3Prefix``. The wrong key
-        # was rejected by botocore client-side with
-        #   Unknown parameter in OutputConfig: "S3KeyPrefix",
-        #   must be one of: S3Bucket, S3Prefix
-        # DeployH-30's regression test used a stub client that bypassed
-        # botocore validation, so the typo escaped unit tests.
-        "OutputConfig": {
-            "S3Bucket": bucket,
-            "S3Prefix": output_prefix,
-        },
         # DeployH-30 (2026-12-02): ClientRequestToken must match the
         # Textract regex ^[a-zA-Z0-9-_]+$. Prior code used task_token[:64]
         # but SFN task tokens are base64-encoded and contain `+`, `/`, `=`

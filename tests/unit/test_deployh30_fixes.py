@@ -111,23 +111,14 @@ def test_parse_async_uses_document_id_as_client_request_token():
             f"DeployH-30: ClientRequestToken contains forbidden char {bad_char!r}"
         )
 
-    # DeployH-32 (2026-12-02): regression-direction guards for Textract
-    # param shape. The original DeployH-30 stub bypassed botocore's
-    # client-side validation, so a typo in the param name
-    # (``S3KeyPrefix`` instead of ``S3Prefix``) silently passed unit
-    # tests and only blew up in staging as ParamValidationError. Assert
-    # the correct OutputConfig key is present and the wrong one is not.
-    output_config = kw.get("OutputConfig") or {}
-    assert "S3Prefix" in output_config, (
-        f"DeployH-32: OutputConfig must use 'S3Prefix' (Textract contract); "
-        f"got keys: {sorted(output_config)}"
-    )
-    assert "S3KeyPrefix" not in output_config, (
-        "DeployH-32: 'S3KeyPrefix' is not a valid OutputConfig key -- "
-        "botocore rejects with ParamValidationError. Use 'S3Prefix'."
-    )
-    assert "S3Bucket" in output_config, (
-        "DeployH-32: OutputConfig must carry 'S3Bucket'"
+    # DeployH-34 (2026-12-02): regression-direction guard. OutputConfig
+    # MUST be absent. The DeployH-33 probe
+    # (scripts/probe_textract_outputconfig.ps1) proved that OutputConfig
+    # triggers InvalidS3ObjectException on the CMK-encrypted ingest
+    # bucket. Results are fetched via get_document_analysis in the
+    # completion handler; the OutputConfig path is vestigial.
+    assert "OutputConfig" not in kw, (
+        "DeployH-34: OutputConfig must be omitted from the Textract call"
     )
 
 
@@ -219,9 +210,9 @@ def test_deployh32_textract_params_pass_real_botocore_validation():
         },
     )
     assert cap.kw is not None
-    # These three invariants compose with real botocore validation above.
-    assert "S3Prefix" in cap.kw["OutputConfig"]
-    assert "S3KeyPrefix" not in cap.kw["OutputConfig"]
+    # DeployH-34 (2026-12-02): OutputConfig is absent; ClientRequestToken
+    # still matches the Textract regex.
+    assert "OutputConfig" not in cap.kw
     assert re.match(r"^[a-zA-Z0-9_-]+$", cap.kw["ClientRequestToken"])
 
 

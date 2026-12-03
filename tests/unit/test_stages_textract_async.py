@@ -107,11 +107,21 @@ def test_parse_async_calls_textract_and_writes_pending_checkpoint():
     assert kw["JobTag"] == "t1:d-1"
     assert kw["NotificationChannel"]["SNSTopicArn"].startswith("arn:aws:sns:")
     assert kw["NotificationChannel"]["RoleArn"].startswith("arn:aws:iam:")
-    assert kw["OutputConfig"]["S3Bucket"] == "praj-ingest-dev"
-    # DeployH-32 (2026-12-02): Textract's OutputConfig key is 'S3Prefix',
-    # not 'S3KeyPrefix'. The sibling DocumentLocation.S3Object uses
-    # 'Bucket'/'Name' -- confusing API.
-    assert kw["OutputConfig"]["S3Prefix"] == "checkpoints/t1/d-1/textract_raw/"
+    # DeployH-34 (2026-12-02): OutputConfig MUST be absent. Textract
+    # writes the OutputConfig result under its own service identity,
+    # which requires a kms:Encrypt grant on the destination bucket's
+    # CMK. We never consume that S3 write -- textract_completion_handler
+    # paginates get_document_analysis(JobId=...) via the API. Removing
+    # OutputConfig narrows the CMK blast radius (no Textract-service
+    # grant needed on TenantKmsKey) and fixes staging's
+    # InvalidS3ObjectException (confirmed via
+    # scripts/probe_textract_outputconfig.ps1).
+    assert "OutputConfig" not in kw, (
+        "DeployH-34: Textract call must not include OutputConfig; "
+        "results are fetched via get_document_analysis in the completion "
+        "handler. If this starts failing, someone has reintroduced the "
+        "OutputConfig path -- see Ch.8 DeployH-33/34 narrative."
+    )
     assert kw["ClientRequestToken"]  # idempotency key present
 
     # parse_pending checkpoint carries the task token for the completion handler.

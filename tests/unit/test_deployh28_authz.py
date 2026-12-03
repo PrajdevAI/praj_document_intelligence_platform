@@ -366,19 +366,19 @@ def test_cfn_appfunction_env_wires_praj_stage_role_arn():
     assert "PRAJ_STAGE_ROLE_ARN" in env
 
 
-def test_deployh33_tenant_kms_key_allows_textract_service_principal():
-    """DeployH-33 (2026-12-02): TenantKmsKey must grant the Textract
-    service principal kms:Decrypt. Textract's async pipeline processes
-    the source PDF in its own infrastructure under its service identity;
-    the caller's grant on AppStageExecutionRole covers only the
-    synchronous S3 read during StartDocumentAnalysis. Without this
-    resource-based grant the Start call returns the staging-observed
-    error::
+def test_deployh34_tenant_kms_key_does_not_grant_textract_service():
+    """DeployH-34 (2026-12-02): regression-direction guard. The
+    DeployH-33 probe (scripts/probe_textract_outputconfig.ps1) proved
+    that InvalidS3ObjectException was caused by Textract's OutputConfig
+    write path, NOT by Textract reading the source PDF. The tenant-safe
+    fix lives in parse.py (OutputConfig removed), so this CMK must NOT
+    grant the Textract service principal. Keeping the CMK blast radius
+    narrow is a tenant-isolation invariant.
 
-        Praj.ParseFailed: textract_failed:InvalidS3ObjectException
-
-    aws:SourceAccount must scope the grant to the stack account to
-    prevent cross-account Textract from using the key (confused-deputy).
+    If a future edit grants textract.amazonaws.com on TenantKmsKey, it
+    reopens the blast-radius risk without justification and this test
+    fails fast. Raise the issue in a separate ticket with a concrete
+    read path that requires the grant (we do not currently have one).
     """
     tree = _cfn()
     statements = (
@@ -389,29 +389,11 @@ def test_deployh33_tenant_kms_key_allows_textract_service_principal():
         s for s in statements
         if (s.get("Principal") or {}).get("Service") == "textract.amazonaws.com"
     ]
-    assert textract_stmts, (
-        "TenantKmsKey must grant textract.amazonaws.com -- Textract async "
-        "processing fails with InvalidS3ObjectException otherwise."
-    )
-    assert len(textract_stmts) == 1, (
-        f"Expected exactly one Textract grant; got {len(textract_stmts)}"
-    )
-    stmt = textract_stmts[0]
-    assert stmt.get("Effect") == "Allow"
-    action = stmt.get("Action")
-    actions = action if isinstance(action, list) else [action]
-    assert "kms:Decrypt" in actions, (
-        f"Textract grant must include kms:Decrypt; got {actions}"
-    )
-    # Confused-deputy guard: must scope by aws:SourceAccount.
-    source_account = (
-        stmt.get("Condition", {})
-        .get("StringEquals", {})
-        .get("aws:SourceAccount")
-    )
-    assert source_account is not None, (
-        "Textract grant must scope by aws:SourceAccount to prevent "
-        "cross-account Textract from using this CMK (confused-deputy)."
+    assert not textract_stmts, (
+        "DeployH-34: TenantKmsKey must NOT grant textract.amazonaws.com. "
+        "If a Textract flow needs CMK access, remove OutputConfig and "
+        "use GetDocumentAnalysis instead (textract_completion_handler.py "
+        "pattern). See DeployH-34 Ch.8 narrative."
     )
 
 

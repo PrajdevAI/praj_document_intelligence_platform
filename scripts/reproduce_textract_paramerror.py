@@ -36,11 +36,11 @@ kwargs = {
         "RoleArn": "arn:aws:iam::382876614179:role/praj-staging-textract-publish",
     },
     "JobTag": job_tag,
-    "OutputConfig": {
-        "S3Bucket": "praj-staging-382876614179-ingest",
-        # DeployH-32: this key is S3Prefix, NOT S3KeyPrefix.
-        "S3Prefix": output_prefix,
-    },
+    # DeployH-34: OutputConfig intentionally omitted -- parse.py no longer
+    # sends it. The probe at probe_textract_outputconfig.ps1 confirmed
+    # OutputConfig causes InvalidS3ObjectException on the CMK-encrypted
+    # ingest bucket. output_prefix is retained above only so the diff
+    # is clear; the call uses no OutputConfig.
     "ClientRequestToken": document_id,
 }
 
