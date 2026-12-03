@@ -74,6 +74,24 @@ Parameters:
       and recover stages. Exposed via PRAJ_BEDROCK_MODEL_ID on the Lambda.
       Must be a model Bedrock is currently serving (deprecated versions
       return ResourceNotFoundException with "end of its life").
+  # DeployH-40 (2026-12-03): durable tenant-to-inference-profile map.
+  # Pre-this, the tenant_inference_profiles value had to be stamped
+  # on the Lambda via a manual update-function-configuration call,
+  # which CFN overwrote on every apply. Now wired through a CFN
+  # parameter -> AppFunction env var, consumed by
+  # praj/config.py:258 (_get_json) -> praj/engines/bedrock_extractor.py:314
+  # (_resolve_model_id's H3 allowlist).
+  TenantInferenceProfiles:
+    Type: String
+    Default: "{}"
+    AllowedPattern: "^\\{.*\\}$"
+    Description: >
+      JSON object mapping tenant_id to Bedrock application
+      inference profile ARN. Example: {"t-alpha":"arn:aws:bedrock:<region>:<account>:application-inference-profile/<id>"}.
+      Each listed profile MUST be tagged prajai:tenant=<tenant_id> or
+      AppStageExecutionRole's BedrockInvokeTenantAppProfile condition
+      rejects the call. Exposed via PRAJ_TENANT_INFERENCE_PROFILES on
+      AppFunction.
   AuroraMinCapacity:
     Type: Number
     Default: 0.5
@@ -1203,11 +1221,15 @@ Resources:
               # application-inference-profile/*) and only
               # bedrock:InvokeModel (our extractor calls converse()).
               # Both gaps closed below.
+              # DeployH-40 (2026-12-03): bedrock:Converse is NOT a valid
+              # IAM action -- the Bedrock Converse API is authorised
+              # under bedrock:InvokeModel. DeployH-39 added it in
+              # error; removed here. Our extractor's converse() call
+              # at praj/engines/bedrock_extractor.py:197-212 runs
+              # under the InvokeModel grant unchanged.
               - Sid: BedrockInvokeTenantAppProfile
                 Effect: Allow
-                Action:
-                  - bedrock:InvokeModel
-                  - bedrock:Converse
+                Action: bedrock:InvokeModel
                 Resource:
                   - !Sub "arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:application-inference-profile/*"
                 Condition:
@@ -1215,9 +1237,7 @@ Resources:
                     "aws:ResourceTag/prajai:tenant": "${aws:PrincipalTag/tenant_id}"
               - Sid: BedrockInvokeUnderlyingModelsViaAppProfile
                 Effect: Allow
-                Action:
-                  - bedrock:InvokeModel
-                  - bedrock:Converse
+                Action: bedrock:InvokeModel
                 Resource:
                   # System cross-region inference profiles (e.g. "us.*").
                   - !Sub "arn:${AWS::Partition}:bedrock:*:*:inference-profile/*"
@@ -1339,6 +1359,11 @@ Resources:
           # the extract/recover stages propagate it to Converse calls via
           # BedrockExtractor._resolve_model_id.
           PRAJ_BEDROCK_MODEL_ID: !Ref BedrockModelId
+          # DeployH-40 (2026-12-03): durable tenant-to-inference-profile
+          # map, consumed by praj/config.py:258 (_get_json) and
+          # praj/engines/bedrock_extractor.py:314 (_resolve_model_id's
+          # H3 allowlist). CFN parameter TenantInferenceProfiles above.
+          PRAJ_TENANT_INFERENCE_PROFILES: !Ref TenantInferenceProfiles
       LoggingConfig:
         LogFormat: JSON
         LogGroup: !Ref AppLogGroup

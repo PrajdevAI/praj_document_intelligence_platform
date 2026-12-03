@@ -407,8 +407,13 @@ def test_deployh39_bedrock_app_profile_grant_preserves_tenant_isolation():
     actions = app.get("Action") or []
     actions = actions if isinstance(actions, list) else [actions]
     assert "bedrock:InvokeModel" in actions
-    assert "bedrock:Converse" in actions, (
-        "DeployH-39: bedrock:Converse must be granted (extractor calls converse())"
+    # DeployH-40 (2026-12-03): bedrock:Converse is NOT a valid IAM
+    # action -- the Converse API is served under bedrock:InvokeModel.
+    # DeployH-39 added it in error; DeployH-40 removed it. Guard
+    # against reintroduction.
+    assert "bedrock:Converse" not in actions, (
+        "DeployH-40: bedrock:Converse is not a valid IAM action; "
+        "the Converse API is served under bedrock:InvokeModel"
     )
     resource = app.get("Resource")
     resource_list = resource if isinstance(resource, list) else [resource]
@@ -441,7 +446,12 @@ def test_deployh39_bedrock_app_profile_grant_preserves_tenant_isolation():
     actions = under.get("Action") or []
     actions = actions if isinstance(actions, list) else [actions]
     assert "bedrock:InvokeModel" in actions
-    assert "bedrock:Converse" in actions
+    # DeployH-40: bedrock:Converse is not a valid IAM action (see
+    # Statement A assertion above).
+    assert "bedrock:Converse" not in actions, (
+        "DeployH-40: bedrock:Converse is not a valid IAM action; "
+        "the Converse API is served under bedrock:InvokeModel"
+    )
     resources = under.get("Resource") or []
     resources = resources if isinstance(resources, list) else [resources]
     joined = " ".join(resources)
@@ -473,6 +483,87 @@ def test_deployh39_bedrock_app_profile_grant_preserves_tenant_isolation():
     assert "application-inference-profile" in str(ip_cond), (
         f"DeployH-39: InferenceProfileArn condition must pin to an "
         f"application-inference-profile ARN; got {ip_cond!r}"
+    )
+
+
+def test_deployh40_tenant_inference_profiles_cfn_wiring():
+    """DeployH-40 (2026-12-03): the CFN template must declare a
+    TenantInferenceProfiles Parameter (Type String, Default "{}")
+    AND wire it as PRAJ_TENANT_INFERENCE_PROFILES on AppFunction.
+    Pre-fix, the operator could only land the map on Lambda via a
+    manual update-function-configuration call that CFN overwrote on
+    every apply.
+    """
+    tree = _cfn()
+
+    params = tree.get("Parameters") or {}
+    assert "TenantInferenceProfiles" in params, (
+        "DeployH-40: CFN must declare a TenantInferenceProfiles "
+        "Parameter so the operator's tenant->profile map persists "
+        "across deploys."
+    )
+    p = params["TenantInferenceProfiles"]
+    assert p.get("Type") == "String", (
+        f"DeployH-40: Parameter Type must be String; got {p.get('Type')!r}"
+    )
+    assert p.get("Default") == "{}", (
+        f"DeployH-40: Default must be '{{}}' (empty JSON map); got "
+        f"{p.get('Default')!r}"
+    )
+
+    env = (
+        tree["Resources"]["AppFunction"]
+        ["Properties"]["Environment"]["Variables"]
+    )
+    assert "PRAJ_TENANT_INFERENCE_PROFILES" in env, (
+        "DeployH-40: AppFunction must set PRAJ_TENANT_INFERENCE_PROFILES "
+        "(praj/config.py:258 reads it)"
+    )
+    # _CfnLoader strips intrinsic tags to raw scalars; !Ref
+    # TenantInferenceProfiles becomes the string
+    # "TenantInferenceProfiles".
+    assert env["PRAJ_TENANT_INFERENCE_PROFILES"] == "TenantInferenceProfiles", (
+        f"DeployH-40: PRAJ_TENANT_INFERENCE_PROFILES must be "
+        f"!Ref TenantInferenceProfiles (got "
+        f"{env['PRAJ_TENANT_INFERENCE_PROFILES']!r})"
+    )
+
+
+def test_deployh40_staging_params_associates_t_alpha_with_app_profile():
+    """DeployH-40 (2026-12-03): scripts/deploy/params.staging.json
+    must set TenantInferenceProfiles to a JSON string that associates
+    t-alpha with the existing application inference profile ARN. The
+    staging deploy inherits this param via deploy.ps1 Invoke-Apply,
+    which feeds it to cloudformation create-change-set as
+    ParameterKey=TenantInferenceProfiles.
+    """
+    import json
+    staging = json.loads(
+        (REPO_ROOT / "scripts" / "deploy" / "params.staging.json")
+        .read_text(encoding="utf-8")
+    )
+    raw = staging.get("TenantInferenceProfiles")
+    assert raw is not None, (
+        "DeployH-40: TenantInferenceProfiles key missing from staging "
+        "params; the operator's tenant->profile map won't land on "
+        "AppFunction env."
+    )
+    # The value is a JSON string (nested encoding).
+    mapping = json.loads(raw)
+    assert isinstance(mapping, dict)
+    assert "t-alpha" in mapping, (
+        f"DeployH-40: staging params must associate t-alpha; got "
+        f"keys={list(mapping)}"
+    )
+    arn = mapping["t-alpha"]
+    assert arn.endswith("ijkzr4sn3ykt"), (
+        f"DeployH-40: t-alpha must be associated with the operator's "
+        f"existing application inference profile ending ijkzr4sn3ykt; "
+        f"got {arn!r}"
+    )
+    assert "application-inference-profile" in arn, (
+        f"DeployH-40: ARN must target application-inference-profile "
+        f"(not plain inference-profile or foundation-model); got {arn!r}"
     )
 
 

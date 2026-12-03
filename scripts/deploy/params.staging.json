@@ -14,5 +14,6 @@
   "MigrateDbSecretArn": "<fill-in>",
   "ExistingDbSecurityGroupId": "<fill-in>",
   "BedrockRegion": "us-east-1",
-  "BedrockModelId": "us.anthropic.claude-haiku-4-5-20251001-v1:0"
+  "BedrockModelId": "us.anthropic.claude-haiku-4-5-20251001-v1:0",
+  "TenantInferenceProfiles": "{\"t-alpha\":\"arn:aws:bedrock:us-east-1:382876614179:application-inference-profile/ijkzr4sn3ykt\"}"
 }

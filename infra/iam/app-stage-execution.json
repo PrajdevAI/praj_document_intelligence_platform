@@ -54,13 +54,10 @@
       }
     },
     {
-      "_comment": "DeployH-39 (2026-12-03): Bedrock Converse / InvokeModel on a tenant-scoped APPLICATION inference profile. The profile is tagged prajai:tenant=<tenant> by the tenant-provisioning runbook; the ResourceTag condition is the tenant gate. Pre-DeployH-39 the grant covered inference-profile/* only (not application-inference-profile/*) and only bedrock:InvokeModel (our extractor calls converse()).",
+      "_comment": "DeployH-40 (2026-12-03): Bedrock InvokeModel on a tenant-scoped APPLICATION inference profile. The profile is tagged prajai:tenant=<tenant> by the tenant-provisioning runbook; the ResourceTag condition is the tenant gate. The Converse API is served under bedrock:InvokeModel (DeployH-39 erroneously added bedrock:Converse as a separate action -- it is not a valid IAM action, removed in DeployH-40).",
       "Sid": "BedrockInvokeTenantAppProfile",
       "Effect": "Allow",
-      "Action": [
-        "bedrock:InvokeModel",
-        "bedrock:Converse"
-      ],
+      "Action": "bedrock:InvokeModel",
       "Resource": "arn:aws:bedrock:{Region}:{AccountId}:application-inference-profile/*",
       "Condition": {
         "StringEquals": {
@@ -69,13 +66,10 @@
       }
     },
     {
-      "_comment": "DeployH-39 (2026-12-03): defence-in-depth on the underlying resources an application inference profile fans out to (system cross-region inference profiles and foundation models). The bedrock:InferenceProfileArn condition pins the call to an application profile owned by this stack account -- direct foundation-model invocation bypassing an app profile is rejected because the condition does not evaluate.",
+      "_comment": "DeployH-40 (2026-12-03): defence-in-depth on the underlying resources an application inference profile fans out to (system cross-region inference profiles and foundation models). The bedrock:InferenceProfileArn condition pins the call to an application profile owned by this stack account -- direct foundation-model invocation bypassing an app profile is rejected because the condition does not evaluate. Converse API is served under bedrock:InvokeModel.",
       "Sid": "BedrockInvokeUnderlyingModelsViaAppProfile",
       "Effect": "Allow",
-      "Action": [
-        "bedrock:InvokeModel",
-        "bedrock:Converse"
-      ],
+      "Action": "bedrock:InvokeModel",
       "Resource": [
         "arn:aws:bedrock:*:*:inference-profile/*",
         "arn:aws:bedrock:*::foundation-model/*"
