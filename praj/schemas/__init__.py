@@ -6,10 +6,21 @@ Pydantic model. The registry is the authority on what ``strict`` vs
 and what the neighbour-label list is for the B2 locality check.
 """
 from .registry import (
+    LINE_ITEMS,
+    ConsistencyRule,
     FieldSpec,
     KindSchema,
+    SchemaExtension,
     SchemaRegistry,
     get_registry,
 )
 
-__all__ = ["FieldSpec", "KindSchema", "SchemaRegistry", "get_registry"]
+__all__ = [
+    "LINE_ITEMS",
+    "ConsistencyRule",
+    "FieldSpec",
+    "KindSchema",
+    "SchemaExtension",
+    "SchemaRegistry",
+    "get_registry",
+]

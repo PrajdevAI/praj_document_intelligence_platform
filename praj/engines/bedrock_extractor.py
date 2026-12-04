@@ -35,8 +35,10 @@ from pydantic import BaseModel, Field, ValidationError, field_validator
 
 from ..config import Settings, get_settings
 from ..errors import BedrockThrottled, ValidationFailed
+from ..schemas import KindSchema
 from .extraction import JOIN_RULES, ExtractionResult, Pointer, copy_value
 from .parsing import Block
+from .schema_mapping import finalize, render_prompt
 
 
 def _is_throttle(exc: Exception) -> bool:
@@ -84,11 +86,16 @@ class _PointerJson(BaseModel):
 
 
 class _ExtractionJson(BaseModel):
-    """Top-level model: ``{field_name: {block_ids, join}}``."""
+    """Top-level model: ``{field_name: {block_ids, join}}``.
+
+    DeployH-44: ``additional`` carries document-specific fields outside the
+    schema; optional so pre-DeployH-44 response shapes still validate.
+    """
 
     pointers: dict[str, _PointerJson]
+    additional: dict[str, _PointerJson] = Field(default_factory=dict)
 
-    @field_validator("pointers")
+    @field_validator("pointers", "additional")
     @classmethod
     def _validate_pointers(cls, v: dict[str, _PointerJson]) -> dict[str, _PointerJson]:
         for name, p in v.items():
@@ -182,7 +189,12 @@ class BedrockExtractor:
     output_tokens: int = 0
     cost_cents: int = 0
     # Fields hint — when empty the adapter falls back to a generic prompt.
+    # Legacy path only: superseded by ``schema`` when that is set.
     field_names: tuple[str, ...] = field(default_factory=tuple)
+    # DeployH-44 — the resolved, versioned schema (same object the verifier
+    # and recovery ladder receive). When set, the prompt is built from it
+    # and the result is canonicalized + normalized against it.
+    schema: KindSchema | None = None
 
     def __post_init__(self) -> None:
         self.settings = self.settings or get_settings()
@@ -195,7 +207,12 @@ class BedrockExtractor:
         settings = self.settings
         assert settings is not None  # for the type checker
         model_id = self._resolve_model_id(settings)
-        prompt = _pointer_prompt(blocks, kind, self.field_names or ("ALL",))
+        schema = self.schema if (self.schema is not None and self.schema.kind == kind) else None
+        if schema is not None:
+            prompt = render_prompt(blocks, schema)
+        else:
+            prompt = _pointer_prompt(blocks, kind, self.field_names or ("ALL",))
+        known_ids = {b.get("id") for b in blocks}
 
         last_error: Exception | None = None
         parsed: _ExtractionJson | None = None
@@ -211,7 +228,12 @@ class BedrockExtractor:
         converse_kwargs: dict[str, Any] = {
             "modelId": model_id,
             "messages": [{"role": "user", "content": [{"text": prompt}]}],
-            "inferenceConfig": {"temperature": 0.0, "maxTokens": 2048},
+            # DeployH-44: line-item pointers need more output room than the
+            # four-field legacy prompt; 2048 truncated multi-row invoices.
+            "inferenceConfig": {
+                "temperature": 0.0,
+                "maxTokens": 4096 if schema is not None else 2048,
+            },
         }
         if settings.bedrock_guardrail_id:
             converse_kwargs["guardrailConfig"] = {
@@ -248,6 +270,21 @@ class BedrockExtractor:
                 text = _parse_converse_response(resp)
                 raw = _pick_json(text)
                 parsed = _ExtractionJson.model_validate(raw)
+                # DeployH-44: a pointer to a block id that is not on the
+                # document is a hallucination -- retry rather than let it
+                # reach the copier.
+                unknown = sorted(
+                    {
+                        bid
+                        for group in (parsed.pointers, parsed.additional)
+                        for pj in group.values()
+                        for bid in pj.block_ids
+                        if bid not in known_ids
+                    }
+                )
+                if unknown:
+                    parsed = None
+                    raise ValidationFailed(f"pointer cites {len(unknown)} unknown block id(s)")
                 break
             except (ValidationFailed, ValidationError) as exc:
                 last_error = exc
@@ -284,19 +321,25 @@ class BedrockExtractor:
         pointers: dict[str, Pointer] = {}
         for fname, pj in parsed.pointers.items():
             pointers[fname] = Pointer(block_ids=tuple(pj.block_ids), join=pj.join)
+        for fname, pj in parsed.additional.items():
+            key = fname if fname not in pointers else f"{fname}_additional"
+            pointers[key] = Pointer(block_ids=tuple(pj.block_ids), join=pj.join)
 
         blocks_by_id = {b["id"]: b for b in blocks}
         values: dict[str, str | float] = {}
         for fname, ptr in pointers.items():
             values[fname] = copy_value(ptr, blocks_by_id)
 
-        return ExtractionResult(
+        result = ExtractionResult(
             pointers=pointers,
             values=values,
             input_tokens=tokens_in,
             output_tokens=tokens_out,
             cost_cents=self.cost_cents,
         )
+        if schema is not None:
+            result = finalize(result, schema, blocks)
+        return result
 
     # --- H3: per-tenant Bedrock inference-profile allowlist -------------
 

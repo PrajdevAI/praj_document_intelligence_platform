@@ -193,6 +193,11 @@ function Script:Save-ResumeLog([hashtable]$Log) {
 # SYNTHETIC FIXTURE GENERATION (PDF only -- see format table)
 # =================================================================
 function Script:New-SyntheticFixtures {
+    # DeployH-44 (2026-12-04): money literals are SINGLE-quoted. In a
+    # double-quoted PowerShell string "$536.25" expands $536 as a (null)
+    # variable, so the generated PDFs printed ".25" / ".00" and every
+    # monetary value in the staging E2E was truncated at the source.
+    # Sidecar key total_due -> total_amount (the canonical schema name).
     $dir = "tests/fixtures"
     New-Item -ItemType Directory -Force -Path $dir | Out-Null
 
@@ -210,12 +215,12 @@ function Script:New-SyntheticFixtures {
                 @(380, 692, "Due Date: 2026-12-31", 10),
                 @(60, 630, "Bill To: Beta Corp", 10),
                 @(60, 540, "Description", 10), @(320, 540, "Qty", 10), @(380, 540, "Unit Price", 10), @(480, 540, "Amount", 10),
-                @(60, 520, "Widget Model A", 10), @(320, 520, "10", 10), @(380, 520, "$15.00", 10), @(480, 520, "$150.00", 10),
-                @(60, 505, "Widget Model B", 10), @(320, 505, "5", 10),  @(380, 505, "$32.00", 10), @(480, 505, "$160.00", 10),
-                @(60, 490, "Support (1 hour)", 10), @(320, 490, "2", 10), @(380, 490, "$95.00", 10), @(480, 490, "$190.00", 10),
-                @(380, 440, "Subtotal:", 10), @(480, 440, "$500.00", 10),
-                @(380, 425, "Tax (7.25%):", 10), @(480, 425, "$36.25", 10),
-                @(380, 410, "Total Due:", 11), @(480, 410, "$536.25", 11)
+                @(60, 520, "Widget Model A", 10), @(320, 520, "10", 10), @(380, 520, '$15.00', 10), @(480, 520, '$150.00', 10),
+                @(60, 505, "Widget Model B", 10), @(320, 505, "5", 10),  @(380, 505, '$32.00', 10), @(480, 505, '$160.00', 10),
+                @(60, 490, "Support (1 hour)", 10), @(320, 490, "2", 10), @(380, 490, '$95.00', 10), @(480, 490, '$190.00', 10),
+                @(380, 440, "Subtotal:", 10), @(480, 440, '$500.00', 10),
+                @(380, 425, "Tax (7.25%):", 10), @(480, 425, '$36.25', 10),
+                @(380, 410, "Total Due:", 11), @(480, 410, '$536.25', 11)
             )
             ExpectedBody = @{
                 kind   = "invoice"
@@ -223,13 +228,13 @@ function Script:New-SyntheticFixtures {
                     vendor_name    = "Acme Widgets LLC"
                     invoice_number = "INV-E2E-001"
                     invoice_date   = "2026-12-01"
-                    total_due      = "536.25"
+                    total_amount   = "536.25"
                 }
                 match_rules = @{
                     vendor_name    = "contains"
                     invoice_number = "contains"
                     invoice_date   = "contains"
-                    total_due      = "contains"
+                    total_amount   = "contains"
                 }
             }
         },
@@ -246,11 +251,11 @@ function Script:New-SyntheticFixtures {
                 @(380, 692, "Due Date: 2027-01-04", 10),
                 @(60, 630, "Bill To: Delta Industries", 10),
                 @(60, 540, "Description", 10), @(320, 540, "Qty", 10), @(380, 540, "Unit Price", 10), @(480, 540, "Amount", 10),
-                @(60, 520, "Steel Bracket (B-200)", 10), @(320, 520, "25", 10), @(380, 520, "$40.00", 10), @(480, 520, "$1000.00", 10),
-                @(60, 505, "Mounting Kit", 10), @(320, 505, "25", 10), @(380, 505, "$8.00", 10), @(480, 505, "$200.00", 10),
-                @(380, 440, "Subtotal:", 10), @(480, 440, "$1200.00", 10),
-                @(380, 425, "Tax (8.25%):", 10), @(480, 425, "$99.00", 10),
-                @(380, 410, "Total Due:", 11), @(480, 410, "$1299.00", 11)
+                @(60, 520, "Steel Bracket (B-200)", 10), @(320, 520, "25", 10), @(380, 520, '$40.00', 10), @(480, 520, '$1000.00', 10),
+                @(60, 505, "Mounting Kit", 10), @(320, 505, "25", 10), @(380, 505, '$8.00', 10), @(480, 505, '$200.00', 10),
+                @(380, 440, "Subtotal:", 10), @(480, 440, '$1200.00', 10),
+                @(380, 425, "Tax (8.25%):", 10), @(480, 425, '$99.00', 10),
+                @(380, 410, "Total Due:", 11), @(480, 410, '$1299.00', 11)
             )
             ExpectedBody = @{
                 kind   = "invoice"
@@ -258,13 +263,13 @@ function Script:New-SyntheticFixtures {
                     vendor_name    = "Globex Fabrication Co"
                     invoice_number = "INV-E2E-002"
                     invoice_date   = "2026-12-05"
-                    total_due      = "1299.00"
+                    total_amount   = "1299.00"
                 }
                 match_rules = @{
                     vendor_name    = "contains"
                     invoice_number = "contains"
                     invoice_date   = "contains"
-                    total_due      = "contains"
+                    total_amount   = "contains"
                 }
             }
         }

@@ -10,7 +10,7 @@ endobj
 << /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>
 endobj
 4 0 obj
-<< /Length 1251 >>
+<< /Length 1283 >>
 stream
 BT /F1 20 Tf 60 750 Td (INVOICE) Tj ET
 BT /F1 14 Tf 60 720 Td (Acme Widgets LLC) Tj ET
@@ -26,22 +26,22 @@ BT /F1 10 Tf 380 540 Td (Unit Price) Tj ET
 BT /F1 10 Tf 480 540 Td (Amount) Tj ET
 BT /F1 10 Tf 60 520 Td (Widget Model A) Tj ET
 BT /F1 10 Tf 320 520 Td (10) Tj ET
-BT /F1 10 Tf 380 520 Td (.00) Tj ET
-BT /F1 10 Tf 480 520 Td (.00) Tj ET
+BT /F1 10 Tf 380 520 Td ($15.00) Tj ET
+BT /F1 10 Tf 480 520 Td ($150.00) Tj ET
 BT /F1 10 Tf 60 505 Td (Widget Model B) Tj ET
 BT /F1 10 Tf 320 505 Td (5) Tj ET
-BT /F1 10 Tf 380 505 Td (.00) Tj ET
-BT /F1 10 Tf 480 505 Td (.00) Tj ET
+BT /F1 10 Tf 380 505 Td ($32.00) Tj ET
+BT /F1 10 Tf 480 505 Td ($160.00) Tj ET
 BT /F1 10 Tf 60 490 Td (Support \(1 hour\)) Tj ET
 BT /F1 10 Tf 320 490 Td (2) Tj ET
-BT /F1 10 Tf 380 490 Td (.00) Tj ET
-BT /F1 10 Tf 480 490 Td (.00) Tj ET
+BT /F1 10 Tf 380 490 Td ($95.00) Tj ET
+BT /F1 10 Tf 480 490 Td ($190.00) Tj ET
 BT /F1 10 Tf 380 440 Td (Subtotal:) Tj ET
-BT /F1 10 Tf 480 440 Td (.00) Tj ET
+BT /F1 10 Tf 480 440 Td ($500.00) Tj ET
 BT /F1 10 Tf 380 425 Td (Tax \(7.25%\):) Tj ET
-BT /F1 10 Tf 480 425 Td (.25) Tj ET
+BT /F1 10 Tf 480 425 Td ($36.25) Tj ET
 BT /F1 11 Tf 380 410 Td (Total Due:) Tj ET
-BT /F1 11 Tf 480 410 Td (.25) Tj ET
+BT /F1 11 Tf 480 410 Td ($536.25) Tj ET
 endstream
 endobj
 5 0 obj
@@ -54,9 +54,9 @@ xref
 0000000064 00000 n 
 0000000121 00000 n 
 0000000247 00000 n 
-0000001550 00000 n 
+0000001582 00000 n 
 trailer
 << /Size 6 /Root 1 0 R >>
 startxref
-1647
+1679
 %%EOF

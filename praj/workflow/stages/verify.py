@@ -17,8 +17,9 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any
 
-from ...engines.extraction import ExtractionResult, Pointer
-from ...engines.verifier import CheckResult, verify
+from ...engines.extraction import ExtractionResult
+from ...engines.schema_mapping import result_from_checkpoint
+from ...engines.verifier import CheckResult, is_blocking, verify
 from ...errors import EvidenceMismatch, ValidationFailed
 from ..stage_dispatcher import register_stage
 from . import _checkpoint
@@ -27,17 +28,9 @@ _STAGE = "verify"
 
 
 def _result_from_checkpoint(chk: dict[str, Any]) -> ExtractionResult:
-    pointers = {
-        f: Pointer(block_ids=tuple(p["block_ids"]), join=p.get("join"))
-        for f, p in (chk.get("pointers") or {}).items()
-    }
-    return ExtractionResult(
-        values=dict(chk.get("values", {})),
-        pointers=pointers,
-        cost_cents=int(chk.get("cost_cents", 0)),
-        input_tokens=int(chk.get("input_tokens", 0)),
-        output_tokens=int(chk.get("output_tokens", 0)),
-    )
+    # DeployH-44: shared with the recover stage; tolerates pre-DeployH-44
+    # checkpoints (no normalized / field_classes / mapping keys).
+    return result_from_checkpoint(chk)
 
 
 def _handler(payload: dict[str, Any], deps: Mapping[str, Any]) -> dict[str, Any]:
@@ -68,7 +61,8 @@ def _handler(payload: dict[str, Any], deps: Mapping[str, Any]) -> dict[str, Any]
         document_id=payload["document_id"], stage=_STAGE,
         obj={
             "checks": [
-                {"field": c.field_name, "check": c.check, "passed": c.passed}
+                {"field": c.field_name, "check": c.check, "passed": c.passed,
+                 "severity": c.severity}
                 for c in checks
             ],
         },
@@ -80,10 +74,9 @@ def _handler(payload: dict[str, Any], deps: Mapping[str, Any]) -> dict[str, Any]
     # error class name; EnqueueReview reads failure detail from the verify
     # checkpoint written above.
     for c in checks:
-        if c.passed:
-            continue
-        spec = schema.fields.get(c.field_name)
-        if spec is None or spec.tier != "strict":
+        # DeployH-44: advisory checks (additional fields, line items,
+        # arithmetic) are recorded above but never block.
+        if not is_blocking(c, schema):
             continue
         code = "evidence_mismatch" if c.check == "evidence_present" else "field_mismatch"
         if code == "evidence_mismatch":

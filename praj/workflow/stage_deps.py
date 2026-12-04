@@ -253,12 +253,14 @@ def build_deps(stage_name: str, payload: dict[str, Any]) -> dict[str, Any]:
     registry = get_registry()
     tenant_id = payload.get("tenant_id") or ""
     kind = payload.get("kind") or "invoice"
-    # Fall back to the default-tenant registry when the tenant has no
-    # override — matches the test-suite registry behaviour.
-    if hasattr(registry, "has") and registry.has(tenant_id, kind):
-        schema = registry.get(tenant_id, kind)
-    else:
-        schema = registry.get("__default__", kind) if hasattr(registry, "get") else None
+    # DeployH-44: one resolution path for every stage -- tenant schema,
+    # else __default__, with the tenant's extension merged on top. The
+    # SAME object is handed to the extractor (prompt), verify and recover,
+    # so they can no longer disagree on field names.
+    try:
+        schema = registry.resolve(tenant_id, kind)
+    except KeyError:
+        schema = None
 
     deps: dict[str, Any] = {
         "session": session,
@@ -299,6 +301,11 @@ def build_deps(stage_name: str, payload: dict[str, Any]) -> dict[str, Any]:
         deps["extractor"] = BedrockExtractor(
             client=_bedrock_client(_stage_session),
             tenant_id=payload.get("tenant_id") or "",
+            # DeployH-44: root-cause fix for the staging E2E failure. Pre-fix
+            # no schema/field list reached the extractor, so the prompt said
+            # "Fields to extract: ALL" and the model invented names
+            # (company_name, total_due) the verifier never looked for.
+            schema=schema,
         )
     if stage_name == "enqueue_review":
         deps["callback_token"] = payload.get("callback_token")

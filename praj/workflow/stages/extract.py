@@ -19,6 +19,7 @@ from collections.abc import Mapping
 from typing import Any
 
 from ...config import get_settings
+from ...engines.schema_mapping import finalize, result_to_checkpoint
 from ...errors import SpendCapExceeded
 from ...observability import CostLedger
 from ..stage_dispatcher import register_stage
@@ -60,6 +61,12 @@ def _handler(payload: dict[str, Any], deps: Mapping[str, Any]) -> dict[str, Any]
     blocks = (parse_chk or {}).get("blocks", [])
 
     result = extractor.extract(blocks, kind=payload["kind"])
+    # DeployH-44: map the extractor output onto the same versioned schema
+    # the verify + recover stages check against (canonical names,
+    # additional fields kept with evidence, normalized values).
+    schema = deps.get("schema")
+    if schema is not None:
+        result = finalize(result, schema, blocks)
     ledger.add(
         "extract",
         cost_cents=result.cost_cents,
@@ -72,16 +79,7 @@ def _handler(payload: dict[str, Any], deps: Mapping[str, Any]) -> dict[str, Any]
         tenant_id=payload["tenant_id"],
         document_id=payload["document_id"],
         stage=_STAGE,
-        obj={
-            "values": dict(result.values),
-            "pointers": {
-                f: {"block_ids": list(p.block_ids), "join": p.join}
-                for f, p in result.pointers.items()
-            },
-            "cost_cents": result.cost_cents,
-            "input_tokens": result.input_tokens,
-            "output_tokens": result.output_tokens,
-        },
+        obj=result_to_checkpoint(result),
     )
 
     payload["stage_result"] = {

@@ -46,6 +46,16 @@ class ExtractionResult:
     input_tokens: int = 0
     output_tokens: int = 0
     cost_cents: int = 0
+    # DeployH-44 — filled by ``schema_mapping.finalize``; all defaulted so
+    # pre-DeployH-44 checkpoints and callers rehydrate unchanged.
+    # field -> canonical normalized value (None when it would not parse).
+    normalized: dict[str, str | None] = field(default_factory=dict)
+    # field -> "required" | "optional" | "additional" | "line_item"
+    field_classes: dict[str, str] = field(default_factory=dict)
+    # returned name -> canonical name, for every rename the mapper applied.
+    mapping: dict[str, str] = field(default_factory=dict)
+    # KindSchema.schema_id the result was finalized against ("" = legacy).
+    schema_id: str = ""
 
 
 class Extractor(Protocol):
@@ -77,8 +87,17 @@ def copy_value(pointer: Pointer, blocks_by_id: Mapping[str, Block]) -> str:
         joined = re.sub(r",,+", ",", joined)
         return joined
     if pointer.join == "sum":
+        from .normalize import normalize_money  # local: avoid import cycle
+
         total = 0.0
         for t in texts:
+            # DeployH-44: parse through the money normalizer first so
+            # accounting negatives "(1,234.00)" and EU "1.234,56" sum
+            # correctly; fall back to the legacy cleaner otherwise.
+            parsed = normalize_money(t)
+            if parsed.ok and parsed.value is not None:
+                total += float(parsed.value)
+                continue
             cleaned = _AMOUNT_CLEAN.sub("", t).replace(",", "")
             if cleaned in ("", "-", "."):
                 continue

@@ -14,6 +14,23 @@ goes to the human-review queue.
 
 D2: ``CostLedger.check_cap`` is called before each strategy; if the cap
 is already exceeded, the ladder skips straight to human_review.
+
+DeployH-44 — ``schema_remap`` runs once, before step 1. It costs nothing
+(no model or OCR call) and corrects extraction/schema mismatches ONLY
+where the document's own evidence supports it:
+
+  a. names are canonicalized against the schema (``company_name`` ->
+     ``vendor_name`` via schema-declared aliases);
+  b. a missing required field adopts the pointer of exactly one returned
+     field whose cited block is label-adjacent for that field AND whose
+     value is valid for the field's kind (ambiguity => no change);
+  c. a field whose cited LINE also contains its label
+     (``Total Due: $536.25``) is narrowed to the single child word that
+     holds a valid value.
+
+The remapped result is re-verified with the full verifier; nothing is
+invented, and a result that still fails continues down the ladder to
+human review. ``schema_remap`` does not count as a non-human attempt.
 """
 from __future__ import annotations
 
@@ -23,9 +40,13 @@ from dataclasses import dataclass, field
 from ..errors import SpendCapExceeded
 from ..observability import CostLedger
 from ..schemas import KindSchema
-from .extraction import ExtractionResult, Extractor
+from .extraction import ExtractionResult, Extractor, Pointer
+from .normalize import normalize
 from .parsing import Block, OcrProvider
-from .verifier import CheckResult, failed_fields, verify
+from .schema_mapping import ADDITIONAL, classify, finalize
+from .verifier import CheckResult, failed_fields, is_blocking, verify
+
+SCHEMA_REMAP = "schema_remap"
 
 STRATEGY_ORDER = (
     "parser_switch",
@@ -75,6 +96,9 @@ def _run_and_verify(ctx: RecoveryContext) -> tuple[ExtractionResult, list[CheckR
             f"{estimate}c would exceed cap {ctx.spend_cap_cents}c"
         )
     result = ctx.extractor.extract(ctx.blocks, kind=ctx.schema.kind)
+    # DeployH-44: whatever extractor ran (base, vision, legacy), its output
+    # is mapped onto the same schema the verifier checks against.
+    result = finalize(result, ctx.schema, ctx.blocks)
     ctx.ledger.add(
         "extract",
         cost_cents=result.cost_cents,
@@ -86,14 +110,96 @@ def _run_and_verify(ctx: RecoveryContext) -> tuple[ExtractionResult, list[CheckR
 
 
 def _passes(checks: Sequence[CheckResult], schema: KindSchema) -> bool:
-    """A strict-tier failure blocks; relaxed failures are advisory."""
-    for c in checks:
-        if c.passed:
+    """A strict-tier failure blocks; relaxed / advisory failures do not."""
+    return not any(is_blocking(c, schema) for c in checks)
+
+
+# ---------- DeployH-44: evidence-grounded schema remap --------------------
+
+
+def _label_adjacent(block_id: str, labels: Sequence[str], blocks: Sequence[Block]) -> bool:
+    """The cited block contains a label, or the block just before it on the
+    same page (reading order) does."""
+    if not labels:
+        return False
+    for i, b in enumerate(blocks):
+        if b.get("id") != block_id:
             continue
-        spec = schema.fields.get(c.field_name)
-        if spec is not None and spec.tier == "strict":
-            return False
-    return True
+        own = (b.get("text") or "").lower()
+        if any(lbl in own for lbl in labels):
+            return True
+        if i > 0 and blocks[i - 1].get("page") == b.get("page"):
+            prev = (blocks[i - 1].get("text") or "").lower()
+            return any(lbl in prev for lbl in labels)
+        return False
+    return False
+
+
+def _valid_for(kind: str, text: str) -> bool:
+    return normalize(kind, text).ok
+
+
+def _schema_remap(
+    ctx: RecoveryContext, result: ExtractionResult,
+) -> ExtractionResult | None:
+    """Return a corrected result, or None when evidence supports no change."""
+    from .extraction import copy_value
+
+    base = finalize(result, ctx.schema, ctx.blocks)
+    pointers = dict(base.pointers)
+    mapping = dict(base.mapping)
+    by_id = {b.get("id"): b for b in ctx.blocks}
+    changed = base.pointers.keys() != result.pointers.keys()
+
+    def _text(ptr: Pointer) -> str | None:
+        try:
+            return copy_value(ptr, by_id)
+        except Exception:  # noqa: BLE001
+            return None
+
+    # (b) missing required field <- exactly one label-adjacent candidate.
+    for fname, spec in ctx.schema.fields.items():
+        if fname in pointers or not spec.required or not spec.neighbour_labels:
+            continue
+        candidates = []
+        for other, ptr in pointers.items():
+            if classify(other, ctx.schema) != ADDITIONAL:
+                continue
+            text = _text(ptr)
+            if text is None or not _valid_for(spec.kind, text):
+                continue
+            if _label_adjacent(ptr.block_ids[0], spec.neighbour_labels, ctx.blocks):
+                candidates.append(other)
+        if len(candidates) == 1:
+            pointers[fname] = pointers.pop(candidates[0])
+            mapping[candidates[0]] = fname
+            changed = True
+
+    # (c) label + value on one LINE -> the single valid child word.
+    for fname, ptr in list(pointers.items()):
+        spec = ctx.schema.fields.get(fname)
+        if spec is None or len(ptr.block_ids) != 1:
+            continue
+        text = _text(ptr)
+        if text is None or _valid_for(spec.kind, text):
+            continue
+        block = by_id.get(ptr.block_ids[0]) or {}
+        words = [
+            c for c in (block.get("children") or ())
+            if c in by_id and _valid_for(spec.kind, by_id[c].get("text") or "")
+        ]
+        if len(words) == 1:
+            pointers[fname] = Pointer(block_ids=(words[0],), join=None)
+            changed = True
+
+    if not changed:
+        return None
+    remapped = ExtractionResult(
+        pointers=pointers, values={},
+        input_tokens=result.input_tokens, output_tokens=result.output_tokens,
+        cost_cents=result.cost_cents, mapping=mapping,
+    )
+    return finalize(remapped, ctx.schema, ctx.blocks)
 
 
 def run_ladder(
@@ -110,6 +216,14 @@ def run_ladder(
     current_result = first_result
     current_checks = list(first_checks)
     non_human_attempts = 0
+
+    # DeployH-44: free, evidence-grounded correction before any paid step.
+    if SCHEMA_REMAP not in ctx.attempted and not _passes(current_checks, ctx.schema):
+        remapped = _schema_remap(ctx, current_result)
+        if remapped is not None:
+            ctx.attempted.append(SCHEMA_REMAP)
+            current_result = remapped
+            current_checks = verify(remapped, ctx.blocks, ctx.schema)
 
     for strategy in STRATEGY_ORDER:
         if _passes(current_checks, ctx.schema):

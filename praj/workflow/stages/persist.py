@@ -20,6 +20,7 @@ from typing import Any
 from ...config import get_settings
 from ...data.models import Extraction
 from ...data.repositories import CostRepo, DocumentRepo, ExtractionRepo
+from ...engines.schema_mapping import to_record
 from ...errors import SchemaVersionDrift
 from ..stage_dispatcher import register_stage
 from . import _checkpoint
@@ -62,16 +63,19 @@ def _handler(payload: dict[str, Any], deps: Mapping[str, Any]) -> dict[str, Any]
         raise ValueError("persist stage requires extract checkpoint")
 
     settings = get_settings()
+    # DeployH-44: take values AND pointers from the same checkpoint. A
+    # post-DeployH-44 recover checkpoint carries its own pointers; a
+    # legacy one (values only) falls back to the extract pointers, which
+    # was the pre-DeployH-44 behaviour.
+    src = rec if (rec and rec.get("pointers")) else ext
     values = (rec or ext).get("values", {})
-    pointers = ext.get("pointers") or {}
-    record = {
-        f: {
-            "value": values.get(f),
-            "block_ids": list(p.get("block_ids", [])),
-            "join": p.get("join"),
-        }
-        for f, p in pointers.items()
-    }
+    pointers = src.get("pointers") or {}
+    record = to_record(
+        pointers, values,
+        normalized=src.get("normalized"),
+        field_classes=src.get("field_classes"),
+        mapping=src.get("mapping"),
+    )
 
     ExtractionRepo(session).add(
         Extraction(

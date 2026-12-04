@@ -1,13 +1,13 @@
 ﻿{
     "match_rules":  {
                         "invoice_date":  "contains",
-                        "total_due":  "contains",
+                        "total_amount":  "contains",
                         "vendor_name":  "contains",
                         "invoice_number":  "contains"
                     },
     "fields":  {
                    "invoice_date":  "2026-12-01",
-                   "total_due":  "536.25",
+                   "total_amount":  "536.25",
                    "vendor_name":  "Acme Widgets LLC",
                    "invoice_number":  "INV-E2E-001"
                },

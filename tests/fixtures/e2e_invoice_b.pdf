@@ -10,7 +10,7 @@ endobj
 << /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>
 endobj
 4 0 obj
-<< /Length 1114 >>
+<< /Length 1141 >>
 stream
 BT /F1 20 Tf 60 750 Td (INVOICE) Tj ET
 BT /F1 14 Tf 60 720 Td (Globex Fabrication Co) Tj ET
@@ -26,18 +26,18 @@ BT /F1 10 Tf 380 540 Td (Unit Price) Tj ET
 BT /F1 10 Tf 480 540 Td (Amount) Tj ET
 BT /F1 10 Tf 60 520 Td (Steel Bracket \(B-200\)) Tj ET
 BT /F1 10 Tf 320 520 Td (25) Tj ET
-BT /F1 10 Tf 380 520 Td (.00) Tj ET
-BT /F1 10 Tf 480 520 Td (.00) Tj ET
+BT /F1 10 Tf 380 520 Td ($40.00) Tj ET
+BT /F1 10 Tf 480 520 Td ($1000.00) Tj ET
 BT /F1 10 Tf 60 505 Td (Mounting Kit) Tj ET
 BT /F1 10 Tf 320 505 Td (25) Tj ET
-BT /F1 10 Tf 380 505 Td (.00) Tj ET
-BT /F1 10 Tf 480 505 Td (.00) Tj ET
+BT /F1 10 Tf 380 505 Td ($8.00) Tj ET
+BT /F1 10 Tf 480 505 Td ($200.00) Tj ET
 BT /F1 10 Tf 380 440 Td (Subtotal:) Tj ET
-BT /F1 10 Tf 480 440 Td (.00) Tj ET
+BT /F1 10 Tf 480 440 Td ($1200.00) Tj ET
 BT /F1 10 Tf 380 425 Td (Tax \(8.25%\):) Tj ET
-BT /F1 10 Tf 480 425 Td (.00) Tj ET
+BT /F1 10 Tf 480 425 Td ($99.00) Tj ET
 BT /F1 11 Tf 380 410 Td (Total Due:) Tj ET
-BT /F1 11 Tf 480 410 Td (.00) Tj ET
+BT /F1 11 Tf 480 410 Td ($1299.00) Tj ET
 endstream
 endobj
 5 0 obj
@@ -50,9 +50,9 @@ xref
 0000000064 00000 n 
 0000000121 00000 n 
 0000000247 00000 n 
-0000001413 00000 n 
+0000001440 00000 n 
 trailer
 << /Size 6 /Root 1 0 R >>
 startxref
-1510
+1537
 %%EOF

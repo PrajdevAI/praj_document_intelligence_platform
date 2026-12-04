@@ -20,8 +20,8 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any
 
-from ...engines.extraction import ExtractionResult, Pointer
-from ...engines.recovery import RecoveryContext, run_ladder
+from ...engines.recovery import SCHEMA_REMAP, RecoveryContext, run_ladder
+from ...engines.schema_mapping import result_from_checkpoint, result_to_checkpoint
 from ...engines.verifier import CheckResult, verify
 from ...errors import NeedsHuman, SpendCapExceeded
 from ..stage_dispatcher import register_stage
@@ -37,6 +37,17 @@ def _handler(payload: dict[str, Any], deps: Mapping[str, Any]) -> dict[str, Any]
     extractor = deps["extractor"]
     ledger = deps["ledger"]
     blocks = deps.get("blocks") or []
+    if not blocks:
+        # DeployH-44: build_deps never supplies ``blocks``; pre-fix the
+        # ladder therefore verified every attempt against an EMPTY block
+        # set (every pointer "missing blocks") and could only ever end in
+        # human review. Read them from the parse checkpoint, exactly as
+        # the verify stage does.
+        parse_chk = _checkpoint.read(
+            store, bucket, tenant_id=payload["tenant_id"],
+            document_id=payload["document_id"], stage="parse",
+        )
+        blocks = (parse_chk or {}).get("blocks", []) or []
 
     # Rehydrate the pre-ladder extraction + checks from the extract +
     # verify checkpoints so the ladder sees the same state the previous
@@ -47,17 +58,7 @@ def _handler(payload: dict[str, Any], deps: Mapping[str, Any]) -> dict[str, Any]
     )
     if ext_chk is None:
         raise ValueError("recover stage requires extract checkpoint")
-    pointers = {
-        f: Pointer(block_ids=tuple(p["block_ids"]), join=p.get("join"))
-        for f, p in (ext_chk.get("pointers") or {}).items()
-    }
-    first_result = ExtractionResult(
-        values=dict(ext_chk.get("values", {})),
-        pointers=pointers,
-        cost_cents=int(ext_chk.get("cost_cents", 0)),
-        input_tokens=int(ext_chk.get("input_tokens", 0)),
-        output_tokens=int(ext_chk.get("output_tokens", 0)),
-    )
+    first_result = result_from_checkpoint(ext_chk)
     first_checks: list[CheckResult] = verify(first_result, blocks, schema)
 
     from ...config import get_settings
@@ -95,8 +96,10 @@ def _handler(payload: dict[str, Any], deps: Mapping[str, Any]) -> dict[str, Any]
     # H — the ASL's BumpNonHumanAttempts Pass state owns the increment; the
     # dispatcher also derives it from recovery_attempted so the payload
     # scalar is authoritative but no longer handler-mutated here.
+    # DeployH-44: the free schema_remap step is not a paid/non-human
+    # recovery attempt and must not consume the ASL's two-attempt budget.
     payload["non_human_attempts"] = sum(
-        1 for s in ctx.attempted if s != "human_review"
+        1 for s in ctx.attempted if s not in ("human_review", SCHEMA_REMAP)
     )
 
     _checkpoint.write(
@@ -106,9 +109,13 @@ def _handler(payload: dict[str, Any], deps: Mapping[str, Any]) -> dict[str, Any]
             "strategy": outcome.strategy,
             "passed": outcome.passed,
             "needs_human": outcome.needs_human,
-            "values": dict(outcome.result.values),
+            # DeployH-44: pointers + normalized values travel with the
+            # recovered values so persist never pairs recovered values
+            # with the pre-recovery evidence.
+            **result_to_checkpoint(outcome.result),
             "checks": [
-                {"field": c.field_name, "check": c.check, "passed": c.passed}
+                {"field": c.field_name, "check": c.check, "passed": c.passed,
+                 "severity": c.severity}
                 for c in outcome.checks
             ],
         },

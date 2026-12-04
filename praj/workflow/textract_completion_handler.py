@@ -104,18 +104,61 @@ def _collect_blocks(textract: Any, job_id: str) -> list[dict[str, Any]]:
             kwargs["NextToken"] = next_token
         resp = textract.get_document_analysis(**kwargs)
         for b in resp.get("Blocks", []) or []:
-            blocks.append(
-                {
-                    "id": b.get("Id"),
-                    "page": b.get("Page", 1),
-                    "kind": b.get("BlockType", "WORD"),
-                    "text": b.get("Text", ""),
-                    "bbox": _bbox(b),
-                }
-            )
+            blk: dict[str, Any] = {
+                "id": b.get("Id"),
+                "page": b.get("Page", 1),
+                "kind": b.get("BlockType", "WORD"),
+                "text": b.get("Text", ""),
+                "bbox": _bbox(b),
+            }
+            # DeployH-44: keep structure Textract already gave us. Pre-fix
+            # Relationships were dropped, so CELL blocks arrived with no
+            # text and no row/column -- line items were unrecoverable and
+            # the model could only cite whole LINEs ("Total Due: $536.25").
+            children = _child_ids(b)
+            if children:
+                blk["children"] = children
+            if b.get("BlockType") in ("CELL", "MERGED_CELL"):
+                blk["row"] = b.get("RowIndex")
+                blk["col"] = b.get("ColumnIndex")
+            blocks.append(blk)
         next_token = resp.get("NextToken")
         if not next_token:
             break
+    return _reconstruct_structure(blocks)
+
+
+def _child_ids(b: dict[str, Any]) -> list[str]:
+    ids: list[str] = []
+    for rel in b.get("Relationships") or []:
+        if rel.get("Type") == "CHILD":
+            ids.extend(rel.get("Ids") or [])
+    return ids
+
+
+def _reconstruct_structure(blocks: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """DeployH-44: give CELL blocks their text and table id.
+
+    Textract CELL blocks carry no ``Text``; their content is the CHILD
+    WORD blocks. The reconstructed text is the space-joined child words --
+    the same text a ``concat_whitespace`` pointer over those words yields,
+    so cell pointers stay deterministic and grounded.
+    """
+    by_id = {b["id"]: b for b in blocks if b.get("id")}
+    for b in blocks:
+        if b.get("kind") == "TABLE":
+            for cid in b.get("children") or ():
+                cell = by_id.get(cid)
+                if cell is not None:
+                    cell["table_id"] = b["id"]
+    for b in blocks:
+        if b.get("kind") in ("CELL", "MERGED_CELL") and not b.get("text"):
+            words = [
+                by_id[c].get("text", "")
+                for c in b.get("children") or ()
+                if c in by_id and by_id[c].get("kind") == "WORD"
+            ]
+            b["text"] = " ".join(w for w in words if w)
     return blocks
 
 

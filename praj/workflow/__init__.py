@@ -26,6 +26,7 @@ from ..data.repositories import (
 from ..engines.extraction import Extractor
 from ..engines.parsing import Block, OcrProvider
 from ..engines.recovery import RecoveryContext, run_ladder
+from ..engines.schema_mapping import finalize, to_record
 from ..engines.verifier import CheckResult, verify
 from ..errors import SpendCapExceeded
 from ..observability import CostLedger, get_tracer
@@ -64,9 +65,7 @@ def run_pipeline(
     settings = get_settings()
     tracer = get_tracer("praj.workflow")
     registry = get_registry()
-    schema = schema or registry.get(
-        tenant_id if registry.has(tenant_id, kind) else "__default__", kind
-    )
+    schema = schema or registry.resolve(tenant_id, kind)
 
     file_hash = hashlib.sha256(raw_bytes).hexdigest()
     doc_id = uuid.uuid4().hex
@@ -124,6 +123,9 @@ def run_pipeline(
                 f"{settings.per_doc_spend_cap_cents}c"
             )
         first = extractor.extract(blocks, kind=kind)
+        # DeployH-44: canonical names + additional fields + normalization,
+        # against the same schema the verifier and ladder use.
+        first = finalize(first, schema, blocks)
         ledger.add(
             "extract",
             cost_cents=first.cost_cents,
@@ -139,14 +141,12 @@ def run_pipeline(
                 tenant_id=tenant_id,
                 model_id=settings.bedrock_model_id,
                 prompt_version=f"{kind}:v{schema.version}",
-                record={
-                    f: {
-                        "value": first.values.get(f),
-                        "block_ids": list(ptr.block_ids),
-                        "join": ptr.join,
-                    }
-                    for f, ptr in first.pointers.items()
-                },
+                record=to_record(
+                    first.pointers, first.values,
+                    normalized=first.normalized,
+                    field_classes=first.field_classes,
+                    mapping=first.mapping,
+                ),
                 accepted=False,
             )
         )
