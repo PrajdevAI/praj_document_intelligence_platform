@@ -825,17 +825,32 @@ function Get-ParameterOverrides {
 
     # DeployH-42 (2026-12-03): forward every operator-supplied CFN
     # parameter from the params file that is not already emitted above
-    # and is not a deploy.ps1-only scaffolding key. Pre-fix, any CFN
-    # parameter added to main.yaml + params.*.json without a matching
-    # line in this hardcoded list was silently dropped from the change
-    # set and CFN substituted its template Default. Production evidence:
-    # AppFunction env PRAJ_TENANT_INFERENCE_PROFILES="{}" despite
-    # .deploy/params.staging.local.json setting it to the real tenant
-    # map. BedrockModelId (DeployH-38) hit the same drift. This block
-    # closes it structurally -- any NEW CFN parameter is auto-forwarded
-    # without editing deploy.ps1. JSON values are stringified verbatim
-    # so embedded JSON (TenantInferenceProfiles is a JSON string on
-    # the CFN parameter) survives unaltered.
+    # and is not a deploy.ps1-only scaffolding key.
+    #
+    # DeployH-43 (2026-12-03): ADDITIONALLY filter against the CFN
+    # template's declared Parameters. Pre-DeployH-43 the forwarding
+    # loop sent every non-scaffolding key -- including local-only
+    # preflight inputs (BedrockRegion) that the template does not
+    # declare -- and CFN rejected the change set with
+    # "Parameters: [BedrockRegion] do not exist in the template".
+    # Dropping BedrockRegion from the params file was not an option:
+    # the preflight validator at $optionalChecks requires it.
+    # Fix: parse the CFN template's Parameters: block via regex at
+    # deploy time, and forward params-file keys only when the name
+    # matches a declared parameter. Keys that are present in the
+    # params file but not declared in the template stay available
+    # for preflight validation without polluting the change set.
+    #
+    # Production evidence (pre-DeployH-42): AppFunction env
+    # PRAJ_TENANT_INFERENCE_PROFILES="{}" despite the local params
+    # file setting it to the real tenant map. BedrockModelId
+    # (DeployH-38) hit the same drift. DeployH-42 closed the
+    # hardcoded-list drift class; DeployH-43 closes the inverse
+    # symptom (over-forwarding local-only preflight keys).
+    #
+    # JSON values are stringified verbatim so embedded JSON
+    # (TenantInferenceProfiles is a JSON string on the CFN parameter)
+    # survives unaltered.
     if ($ParamsPath -and (Test-Path $ParamsPath)) {
         $pj = Get-Content $ParamsPath -Raw | ConvertFrom-Json
         $emittedKeys = @($kv | ForEach-Object { ($_ -split '=', 2)[0] })
@@ -844,13 +859,43 @@ function Get-ParameterOverrides {
             'AccountId', 'StackName', 'Region',
             'ArtifactBucket', 'ImageTag'
         )
+        # DeployH-43: load declared CFN parameter names from the
+        # template file. Parse the YAML's Parameters: block via
+        # regex -- param names are lines indented exactly two spaces
+        # with the name:<EOL> shape (no inline value). Narrow to the
+        # Parameters section so unrelated top-level sections
+        # (Resources, Outputs) don't leak pseudo-names.
+        $declaredCfnParams = @()
+        if (Test-Path $TemplatePath) {
+            $tmplContent = Get-Content $TemplatePath -Raw
+            $paramsBlockMatch = [regex]::Match(
+                $tmplContent,
+                "(?ms)^Parameters:\s*\r?\n(.+?)(?=^[A-Za-z])"
+            )
+            if ($paramsBlockMatch.Success) {
+                $paramsBlock = $paramsBlockMatch.Groups[1].Value
+                $nameMatches = [regex]::Matches(
+                    $paramsBlock,
+                    "(?m)^  ([A-Za-z][A-Za-z0-9]*)\s*:\s*$"
+                )
+                foreach ($nm in $nameMatches) {
+                    $declaredCfnParams += $nm.Groups[1].Value
+                }
+            }
+        }
+
         foreach ($prop in $pj.PSObject.Properties) {
             $name = $prop.Name
             if ($emittedKeys -contains $name) { continue }
             if ($scaffoldingKeys -contains $name) { continue }
-            # Cast to string so numbers/booleans round-trip as strings
-            # (CFN Parameter Type: String). Strings with embedded JSON
-            # (e.g. TenantInferenceProfiles) survive verbatim.
+            # DeployH-43: refuse to forward a key the CFN template
+            # does not declare. Local-only preflight inputs
+            # (BedrockRegion) stay in the params file for the
+            # validator but never reach CFN.
+            if ($declaredCfnParams.Count -gt 0 -and -not ($declaredCfnParams -contains $name)) {
+                Write-Log ("Params file key '{0}' not declared in CFN template -- not forwarded" -f $name) 'INFO'
+                continue
+            }
             $val = [string]$prop.Value
             $kv += "$name=$val"
         }

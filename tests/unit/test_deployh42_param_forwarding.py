@@ -67,17 +67,37 @@ def test_deployh42_get_parameter_overrides_iterates_params_file():
     )
 
 
-def _simulate_get_parameter_overrides(params: dict) -> list[str]:
-    """Reimplements the DeployH-42 forwarding contract in Python so the
-    behavioural assertion exercises the same logic the PS function
-    applies. Returns the list of ``Key=Value`` strings the function
-    would emit for the given params map.
+def _declared_cfn_parameters() -> set[str]:
+    """Parse the CFN template's Parameters: block to discover every
+    declared parameter name. Mirrors the regex ``deploy.ps1`` uses in
+    the DeployH-43 filter so Python-side simulations stay in lock-step
+    with the PS implementation.
+    """
+    tmpl = (REPO_ROOT / "infra" / "cloudformation" / "main.yaml").read_text(encoding="utf-8")
+    block_m = re.search(
+        r"(?ms)^Parameters:\s*\r?\n(.+?)(?=^[A-Za-z])",
+        tmpl,
+    )
+    if not block_m:
+        return set()
+    block = block_m.group(1)
+    return {m.group(1) for m in re.finditer(
+        r"(?m)^  ([A-Za-z][A-Za-z0-9]*)\s*:\s*$",
+        block,
+    )}
 
-    The hardcoded base set mirrors ``Get-ParameterOverrides``' explicit
-    emits before the iteration loop (Env, BringYourOwnDb,
-    CreateVpcEndpoints, ImageUri, plus optionally VpcId/DbSecretArn/
-    PrivateSubnetIds and the BYO-RDS cluster of five). Scaffolding
-    keys are filtered.
+
+def _simulate_get_parameter_overrides(params: dict) -> list[str]:
+    """Reimplements the DeployH-42 + DeployH-43 forwarding contract in
+    Python so the behavioural assertion exercises the same logic the
+    PS function applies. Returns the list of ``Key=Value`` strings the
+    function would emit for the given params map.
+
+    DeployH-42: iterate every key in the params JSON, filter
+    scaffolding + already-emitted.
+    DeployH-43: additionally filter against the CFN template's
+    declared Parameters so local-only preflight inputs (BedrockRegion)
+    do not leak to the change set.
     """
     kv: list[str] = []
     env = params.get("Env", "")
@@ -109,10 +129,16 @@ def _simulate_get_parameter_overrides(params: dict) -> list[str]:
         "ArtifactBucket",
         "ImageTag",
     }
+    declared = _declared_cfn_parameters()
     for name, val in params.items():
         if name in emitted:
             continue
         if name in scaffolding:
+            continue
+        # DeployH-43: refuse to forward keys the CFN template does not
+        # declare. BedrockRegion is a local preflight input, not a
+        # CFN parameter.
+        if declared and name not in declared:
             continue
         kv.append(f"{name}={val}")
     return kv
@@ -190,3 +216,113 @@ def test_deployh42_forwarding_preserves_other_cfn_params():
             f"forwarded to CFN as a parameter -- the template does not "
             f"declare it"
         )
+
+
+# =====================================================================
+# DeployH-43: filter forwarded keys against CFN template declarations
+# =====================================================================
+
+
+def test_deployh43_bedrock_region_stays_in_params_but_not_forwarded():
+    """DeployH-43 (2026-12-03): BedrockRegion is a local preflight input
+    (required by deploy.ps1's $optionalChecks) but is NOT declared as a
+    CFN parameter. It must stay in scripts/deploy/params.staging.json
+    for the preflight validator AND must NOT appear in the forwarded
+    change-set args -- CFN rejects unknown parameters with
+    "Parameters: [BedrockRegion] do not exist in the template".
+    """
+    staging_file = REPO_ROOT / "scripts" / "deploy" / "params.staging.json"
+    staging = json.loads(staging_file.read_text(encoding="utf-8"))
+
+    # Still present in the params file (operator preflight requires it).
+    assert staging.get("BedrockRegion") == "us-east-1", (
+        "DeployH-43: scripts/deploy/params.staging.json must retain "
+        "BedrockRegion=us-east-1 for deploy.ps1's preflight validator "
+        "even though the CFN template does not declare it."
+    )
+
+    # CFN template does NOT declare it.
+    declared = _declared_cfn_parameters()
+    assert "BedrockRegion" not in declared, (
+        "DeployH-43 precondition: main.yaml must not declare "
+        "BedrockRegion as a CFN parameter. If this assertion fails, "
+        "the parameter was added to the template and this test's "
+        "premise is obsolete -- update the operator-preflight / "
+        "CFN-parameter split accordingly."
+    )
+
+    # Simulate the forwarding loop. BedrockRegion must be excluded.
+    output = _simulate_get_parameter_overrides(staging)
+    forwarded_names = {(kv.split("=", 1))[0] for kv in output}
+    assert "BedrockRegion" not in forwarded_names, (
+        f"DeployH-43: BedrockRegion is a local-only preflight input "
+        f"and must NOT be forwarded to the change set (CFN would "
+        f"reject it as an unknown parameter). Got: {forwarded_names}"
+    )
+
+
+def test_deployh43_forwarding_filters_against_cfn_declared_params():
+    """DeployH-43 (2026-12-03): the forwarding loop must filter every
+    params-file key against the CFN template's declared Parameters.
+    Simulates a params file containing a bogus key (``NotADeclaredCfnParam``)
+    and asserts the simulator drops it. Protects against future
+    local-only keys leaking to CFN.
+    """
+    params = {
+        "Env": "staging",
+        "BringYourOwnDb": "true",
+        "CreateVpcEndpoints": "true",
+        "AccountId": "111111111111",
+        "StackName": "praj-test",
+        "Region": "us-east-1",
+        # Legit CFN parameters (must flow through).
+        "BedrockModelId": "us.anthropic.claude-haiku-4-5-20251001-v1:0",
+        "TenantInferenceProfiles": "{}",
+        # Local-only preflight input (template does not declare it).
+        "BedrockRegion": "us-east-1",
+        # Bogus key -- must be dropped.
+        "NotADeclaredCfnParam": "drop-me",
+    }
+    output = _simulate_get_parameter_overrides(params)
+    forwarded_names = {(kv.split("=", 1))[0] for kv in output}
+    # Legit params flow through.
+    assert "BedrockModelId" in forwarded_names
+    assert "TenantInferenceProfiles" in forwarded_names
+    # Local-only / bogus keys are filtered.
+    assert "BedrockRegion" not in forwarded_names, (
+        "DeployH-43: BedrockRegion must be dropped from the change "
+        "set (CFN template does not declare it)"
+    )
+    assert "NotADeclaredCfnParam" not in forwarded_names, (
+        "DeployH-43: unknown keys must be dropped from the change "
+        "set so CFN never sees them"
+    )
+
+
+def test_deployh43_deploy_ps1_has_declared_cfn_params_filter():
+    """DeployH-43 (2026-12-03): structural guard for the filter.
+    The PowerShell function Get-ParameterOverrides must parse the
+    CFN template's Parameters: block (via the same regex Python
+    uses here) and skip forwarding when a params-file key is not
+    in the declared set. If a future revert removes the filter,
+    local-only preflight keys would leak back to the change set.
+    """
+    ps = (REPO_ROOT / "deploy.ps1").read_text(encoding="utf-8")
+    m = re.search(
+        r"function\s+Get-ParameterOverrides\s*\{(.+?)^}",
+        ps,
+        flags=re.MULTILINE | re.DOTALL,
+    )
+    assert m is not None
+    body = m.group(1)
+    assert "declaredCfnParams" in body or "DeclaredCfnParams" in body, (
+        "DeployH-43: Get-ParameterOverrides must parse the CFN "
+        "template's declared parameters and filter the forwarding "
+        "loop against them. The symbol 'declaredCfnParams' names "
+        "the set; a rename is fine but this test guards its "
+        "presence as a signal that the filter exists."
+    )
+    assert "^Parameters:" in body or "Parameters:\\s*" in body, (
+        "DeployH-43: the filter must read the template's "
+        "'Parameters:' block (via regex)."
+    )
