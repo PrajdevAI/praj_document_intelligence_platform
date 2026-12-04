@@ -41,8 +41,19 @@ botocore>=1.34
 
 # Observability
 structlog>=24.1
-opentelemetry-api>=1.27
-opentelemetry-sdk>=1.27
+# Compatibility cap (2026-12-04): fastapi>=0.16x ships built-in OTel
+# instrumentation (fastapi/telemetry/_asgi.py) that calls
+#   opentelemetry._logs.get_logger("fastapi", __version__, provider, schema_url=...)
+# with version/provider POSITIONAL. opentelemetry-api 1.46.0 made those
+# parameters keyword-only, so every request raises
+#   TypeError: get_logger() takes 1 positional argument but 3 positional
+#   arguments (and 1 keyword-only argument) were given
+# FastAPI declares only opentelemetry-api>=1.44.0 (no upper bound), so a
+# fresh resolve picks the broken pair. Floor 1.44 = FastAPI's own minimum;
+# api and sdk are kept on the same minor. Lift the cap once a FastAPI
+# release calls get_logger with keywords (re-run tests/integration/test_api.py).
+opentelemetry-api>=1.44,<1.46
+opentelemetry-sdk>=1.44,<1.46
 
 # Test + dev
 pytest>=8.3
