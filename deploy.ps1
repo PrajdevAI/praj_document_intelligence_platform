@@ -822,6 +822,40 @@ function Get-ParameterOverrides {
         $kv += "ExistingDbSecurityGroupId=$ExistingDbSecurityGroupId"
         $kv += "ExistingDbName=$ExistingDbName"
     }
+
+    # DeployH-42 (2026-12-03): forward every operator-supplied CFN
+    # parameter from the params file that is not already emitted above
+    # and is not a deploy.ps1-only scaffolding key. Pre-fix, any CFN
+    # parameter added to main.yaml + params.*.json without a matching
+    # line in this hardcoded list was silently dropped from the change
+    # set and CFN substituted its template Default. Production evidence:
+    # AppFunction env PRAJ_TENANT_INFERENCE_PROFILES="{}" despite
+    # .deploy/params.staging.local.json setting it to the real tenant
+    # map. BedrockModelId (DeployH-38) hit the same drift. This block
+    # closes it structurally -- any NEW CFN parameter is auto-forwarded
+    # without editing deploy.ps1. JSON values are stringified verbatim
+    # so embedded JSON (TenantInferenceProfiles is a JSON string on
+    # the CFN parameter) survives unaltered.
+    if ($ParamsPath -and (Test-Path $ParamsPath)) {
+        $pj = Get-Content $ParamsPath -Raw | ConvertFrom-Json
+        $emittedKeys = @($kv | ForEach-Object { ($_ -split '=', 2)[0] })
+        # deploy.ps1-only orchestration keys (not CFN parameters).
+        $scaffoldingKeys = @(
+            'AccountId', 'StackName', 'Region',
+            'ArtifactBucket', 'ImageTag'
+        )
+        foreach ($prop in $pj.PSObject.Properties) {
+            $name = $prop.Name
+            if ($emittedKeys -contains $name) { continue }
+            if ($scaffoldingKeys -contains $name) { continue }
+            # Cast to string so numbers/booleans round-trip as strings
+            # (CFN Parameter Type: String). Strings with embedded JSON
+            # (e.g. TenantInferenceProfiles) survive verbatim.
+            $val = [string]$prop.Value
+            $kv += "$name=$val"
+        }
+    }
+
     return $kv
 }
 
